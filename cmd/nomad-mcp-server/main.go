@@ -24,6 +24,7 @@ import (
 
 	"github.com/suyash1603/nomad-mcp-server/pkg/client"
 	"github.com/suyash1603/nomad-mcp-server/pkg/config"
+	"github.com/suyash1603/nomad-mcp-server/pkg/permission"
 	"github.com/suyash1603/nomad-mcp-server/pkg/prompts"
 	"github.com/suyash1603/nomad-mcp-server/pkg/resources"
 	"github.com/suyash1603/nomad-mcp-server/pkg/tools"
@@ -157,9 +158,22 @@ func runDefaultCommand(_ *cobra.Command, _ []string) error {
 // what a troubleshooting session does — a dozen tool calls in a couple of
 // seconds — and being refused partway through.
 func NewServer(cfg *config.Config, logger *log.Logger, opts ...server.ServerOption) (*server.MCPServer, error) {
+	s, _, err := buildServer(cfg, logger, opts...)
+	return s, err
+}
+
+// runtime is what a transport needs besides the MCP server: the pieces Adun's
+// permission check shares with it, so that the check and the tools agree.
+type runtime struct {
+	provider *client.Provider
+	gate     *client.Gate
+	tools    []server.ServerTool
+}
+
+func buildServer(cfg *config.Config, logger *log.Logger, opts ...server.ServerOption) (*server.MCPServer, *runtime, error) {
 	provider, err := client.New(cfg, logger)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	gate := client.NewGate(cfg.ReadOnly, cfg.AllowDestructive, logger)
@@ -201,7 +215,41 @@ func NewServer(cfg *config.Config, logger *log.Logger, opts ...server.ServerOpti
 			Info("read-only mode: mutating tools will be refused")
 	}
 
-	return s, nil
+	return s, &runtime{provider: provider, gate: gate, tools: catalog}, nil
+}
+
+// startPermission starts Adun's permission check when it is configured. The
+// returned stop function is safe to call when it is not.
+func startPermission(cfg *config.Config, rt *runtime, logger *log.Logger) (func(), error) {
+	if cfg.PermissionAddr == "" {
+		return func() {}, nil
+	}
+	token, err := client.ReadTokenFile(cfg.PermissionTokenFile)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", config.EnvPermissionTokenFile, err)
+	}
+	checker, err := permission.NewChecker(rt.provider, rt.gate, rt.tools)
+	if err != nil {
+		return nil, err
+	}
+	handler, err := permission.NewHandler(checker, token)
+	if err != nil {
+		return nil, err
+	}
+	srv, err := permission.Listen(cfg.PermissionAddr, handler)
+	if err != nil {
+		return nil, fmt.Errorf("starting the permission check on %s: %w", cfg.PermissionAddr, err)
+	}
+	go func() {
+		if err := srv.Serve(); err != nil {
+			logger.WithError(err).Error("the permission check stopped")
+		}
+	}()
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}, nil
 }
 
 func runStdioServer(cfg *config.Config, logger *log.Logger) error {
@@ -210,10 +258,16 @@ func runStdioServer(cfg *config.Config, logger *log.Logger) error {
 
 	logStartup(cfg, logger)
 
-	mcpServer, err := NewServer(cfg, logger)
+	mcpServer, rt, err := buildServer(cfg, logger)
 	if err != nil {
 		return err
 	}
+	stopPermission, err := startPermission(cfg, rt, logger)
+	if err != nil {
+		return err
+	}
+	defer stopPermission()
+
 	stdioServer := server.NewStdioServer(mcpServer)
 	stdioServer.SetErrorLogger(stdlog.New(logger.Writer(), "stdioserver ", 0))
 
@@ -245,30 +299,21 @@ func runHTTPServer(cfg *config.Config, logger *log.Logger) error {
 	logStartup(cfg, logger)
 
 	endpointPath := path.Join("/", cfg.MCPEndpoint)
-	mcpServer, err := NewServer(cfg, logger)
+	mcpServer, rt, err := buildServer(cfg, logger)
 	if err != nil {
 		return err
 	}
 
-	streamable := server.NewStreamableHTTPServer(mcpServer,
-		server.WithEndpointPath(endpointPath),
-		server.WithStreamableHTTPLogger(utils.SlogFromLogrus(logger)),
-	)
+	var httpToken string
+	if cfg.HTTPTokenFile != "" {
+		if httpToken, err = client.ReadTokenFile(cfg.HTTPTokenFile); err != nil {
+			return fmt.Errorf("%s: %w", config.EnvHTTPTokenFile, err)
+		}
+	}
 
-	// Wrapped outermost-last: logging sees every request, then per-request
-	// Nomad settings are lifted out of headers, then the origin is validated
-	// before anything reaches the MCP handler.
 	cors := client.LoadCORSConfig(cfg)
 	logCORS(cors, logger)
-
-	handler := client.NewSecurityHandler(streamable, cors, logger)
-	handler = client.NomadContextMiddleware(logger)(handler)
-	handler = client.LoggingMiddleware(logger)(handler)
-
-	mux := http.NewServeMux()
-	mux.Handle(endpointPath, handler)
-	mux.Handle(endpointPath+"/", handler)
-	mux.HandleFunc("/health", healthHandler(cfg, endpointPath, logger))
+	mux := httpMux(cfg, logger, mcpServer, endpointPath, httpToken, cors)
 
 	addr := fmt.Sprintf("%s:%s", cfg.TransportHost, cfg.TransportPort)
 	httpServer := &http.Server{
@@ -287,6 +332,12 @@ func runHTTPServer(cfg *config.Config, logger *log.Logger) error {
 			"TLS is required when binding to a non-localhost address (%s). Set %s and %s",
 			cfg.TransportHost, config.EnvMCPTLSCertFile, config.EnvMCPTLSKeyFile)
 	}
+
+	stopPermission, err := startPermission(cfg, rt, logger)
+	if err != nil {
+		return err
+	}
+	defer stopPermission()
 
 	errC := make(chan error, 1)
 	go func() {
@@ -318,13 +369,50 @@ func runHTTPServer(cfg *config.Config, logger *log.Logger) error {
 	return nil
 }
 
+// httpMux builds the HTTP routes: the MCP endpoint behind its middleware, and
+// /health.
+//
+// The MCP endpoint serves every protocol revision the SDK knows, 2026-07-28
+// included. That revision has no sessions, which is what lets OpenCode pool one
+// connection across its sessions.
+func httpMux(cfg *config.Config, logger *log.Logger, mcpServer *server.MCPServer,
+	endpointPath, httpToken string, cors client.CORSConfig) *http.ServeMux {
+
+	streamable := server.NewStreamableHTTPServer(mcpServer,
+		server.WithEndpointPath(endpointPath),
+		server.WithStreamableHTTPLogger(utils.SlogFromLogrus(logger)),
+	)
+
+	// Wrapped outermost-last: logging sees every request, then per-request
+	// Nomad settings are lifted out of headers, then the origin is validated
+	// before anything reaches the MCP handler.
+	var handler http.Handler = streamable
+	if httpToken != "" {
+		// Inside the origin check, so a CORS preflight, which carries no
+		// credentials, is still answered.
+		handler = client.BearerAuth(httpToken, logger)(handler)
+	}
+	handler = client.NewSecurityHandler(handler, cors, logger)
+	if cfg.PermissionAddr != "" {
+		handler = client.RejectScopeHeaders(logger)(handler)
+	}
+	handler = client.NomadContextMiddleware(logger)(handler)
+	handler = client.LoggingMiddleware(logger)(handler)
+
+	mux := http.NewServeMux()
+	mux.Handle(endpointPath, handler)
+	mux.Handle(endpointPath+"/", handler)
+	mux.HandleFunc("/health", healthHandler(cfg, endpointPath, logger))
+	return mux
+}
+
 // healthHandler reports liveness plus the two facts an operator most often
 // wants to confirm from outside: where the MCP endpoint is, and whether writes
 // are enabled.
 func healthHandler(cfg *config.Config, endpointPath string, logger *log.Logger) http.HandlerFunc {
 	body := fmt.Sprintf(
-		`{"status":"ok","service":"nomad-mcp-server","version":%q,"transport":"streamable-http","endpoint":%q,"read_only":%t}`,
-		version.GetHumanVersion(), endpointPath, cfg.ReadOnly)
+		`{"status":"ok","service":"nomad-mcp-server","version":%q,"transport":"streamable-http","endpoint":%q,"read_only":%t,"permission_check":%t}`,
+		version.GetHumanVersion(), endpointPath, cfg.ReadOnly, cfg.PermissionAddr != "")
 
 	return func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -359,6 +447,9 @@ func logStartup(cfg *config.Config, logger *log.Logger) {
 		"nomad_addr":           cfg.NomadAddr,
 		"nomad_namespace":      cfg.NomadNamespace,
 		"nomad_token_set":      cfg.NomadToken != "",
+		"write_token_set":      cfg.WriteToken != "",
+		"workspace_namespace":  cfg.WorkspaceNamespace,
+		"permission_addr":      cfg.PermissionAddr,
 		"read_only":            cfg.ReadOnly,
 		"allow_variable_reads": cfg.AllowVariableReads,
 		"max_log_bytes":        cfg.MaxLogBytes,
@@ -374,6 +465,9 @@ func logStartup(cfg *config.Config, logger *log.Logger) {
 
 	if !cfg.ReadOnly {
 		logger.Warn("read-only mode is OFF: mutating tools are enabled and can change this cluster")
+	}
+	if cfg.PermissionAddr != "" && cfg.WriteToken == "" {
+		logger.Warn("the permission check is on but " + config.EnvWriteToken + " is unset: writes use the read token")
 	}
 	if cfg.AllowVariableReads {
 		logger.Warn("variable reads are ON: read_variable will return Nomad Variable values, which commonly hold secrets")

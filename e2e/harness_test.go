@@ -99,7 +99,9 @@ func run(m *testing.M) (int, error) {
 		return 0, err
 	}
 
-	return m.Run(), nil
+	code := m.Run()
+	stopACLCluster()
+	return code, nil
 }
 
 // unavailable reports why the e2e suite cannot run, or "" if it can.

@@ -8,6 +8,24 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Tool names, arguments and output shapes are covered by that guarantee: a
 breaking change to any of them means a new major version.
 
+## [Unreleased] (Adun fork)
+
+### Added
+
+- `POST /permission`, Adun's permission check, on its own loopback port. It answers from the cluster's state and follows the JSON Schemas in `pkg/permission/schema/`. See `docs/ADUN.md`.
+- Rule 2 for the workspace namespace (`NOMAD_MCP_WORKSPACE_NAMESPACE`, default `agent`): Docker only, with no privileged mode, host volumes or host network. The job tools and the deployment tools refuse a job that breaks it.
+- `NOMAD_MCP_WRITE_TOKEN`: mutating tools use it, and reads keep `NOMAD_TOKEN`.
+- `NOMAD_MCP_HTTP_TOKEN_FILE`: a bearer token for the MCP endpoint.
+- `deploy/adun/`: the `agent` namespace and the two ACL policies.
+
+### Changed
+
+- `mark3labs/mcp-go` 1.6.0, which serves MCP protocol `2026-07-28`.
+- HCL is parsed in the call's namespace. A token without `parse-job` in the default namespace could not parse before.
+- A job specification that names another namespace than the call is refused.
+- `read_allocation_file` refuses paths in a task's `secrets/` or `private/` directory unless `NOMAD_MCP_ALLOW_VARIABLE_READS` is on.
+- A write to an allocation or a deployment in another namespace than the call names is refused when either namespace is the workspace namespace.
+
 ## [1.4.0] — 2026-09-02
 
 ACL policies, tokens and roles — read, create and update — behind an opt-in

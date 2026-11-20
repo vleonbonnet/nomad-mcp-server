@@ -1,0 +1,352 @@
+{
+  "$id": "https://github.com/vleonbonnet/adun/packages/protocol/schema/permission-check-response.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "v": {
+      "type": "number",
+      "const": 1
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "none",
+        "allow",
+        "ask",
+        "deny"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "maxLength": 2000
+    },
+    "resources": {
+      "maxItems": 32,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      }
+    },
+    "tier": {
+      "type": "string",
+      "enum": [
+        "ordinary",
+        "high"
+      ]
+    },
+    "effects": {
+      "type": "object",
+      "properties": {
+        "access": {
+          "type": "string",
+          "enum": [
+            "read",
+            "write"
+          ]
+        },
+        "workspace": {
+          "type": "boolean"
+        },
+        "risks": {
+          "maxItems": 8,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "money",
+              "delete",
+              "revoke-access",
+              "new-recipient",
+              "infrastructure"
+            ]
+          }
+        },
+        "spend": {
+          "maxItems": 16,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "amountMinor": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "currency": {
+                "type": "string",
+                "pattern": "^[A-Z]{3}$"
+              },
+              "payee": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payeeKind": {
+                "type": "string",
+                "enum": [
+                  "own-account",
+                  "merchant",
+                  "person"
+                ]
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "transfer",
+                  "purchase",
+                  "payment"
+                ]
+              },
+              "label": {
+                "type": "string",
+                "maxLength": 200
+              }
+            },
+            "required": [
+              "amountMinor",
+              "currency",
+              "payee",
+              "payeeKind",
+              "kind"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "egress": {
+          "maxItems": 64,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253,
+            "pattern": "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$|^[0-9a-f:.]+$"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "pending": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "classification": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "open",
+                "view",
+                "type",
+                "click",
+                "submit",
+                "key",
+                "select",
+                "drag",
+                "dialog",
+                "dispatch",
+                "script"
+              ]
+            },
+            "url": {
+              "type": "string",
+              "maxLength": 2000
+            },
+            "origin": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "topOrigin": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "title": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "element": {
+              "type": "object",
+              "properties": {
+                "role": {
+                  "type": "string",
+                  "maxLength": 100
+                },
+                "name": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "text": {
+                  "type": "string",
+                  "maxLength": 500
+                },
+                "formAction": {
+                  "type": "string",
+                  "maxLength": 500
+                },
+                "formMethod": {
+                  "type": "string",
+                  "maxLength": 10
+                },
+                "inputType": {
+                  "type": "string",
+                  "maxLength": 40
+                }
+              },
+              "additionalProperties": false
+            },
+            "key": {
+              "type": "string",
+              "maxLength": 40
+            },
+            "scriptSha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "kind",
+            "url",
+            "origin",
+            "topOrigin"
+          ],
+          "additionalProperties": false
+        },
+        "verdict": {
+          "type": "object",
+          "properties": {
+            "by": {
+              "type": "string",
+              "enum": [
+                "model",
+                "rule",
+                "fallback"
+              ]
+            },
+            "effect": {
+              "type": "string",
+              "enum": [
+                "reads",
+                "changes"
+              ]
+            },
+            "unsure": {
+              "type": "boolean"
+            },
+            "error": {
+              "type": "string",
+              "enum": [
+                "timeout",
+                "unavailable",
+                "unparseable"
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "description": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "risks": {
+              "maxItems": 8,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "money",
+                  "delete",
+                  "revoke-access",
+                  "new-recipient",
+                  "infrastructure"
+                ]
+              }
+            },
+            "amount": {
+              "type": "object",
+              "properties": {
+                "amountMinor": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "currency": {
+                  "type": "string",
+                  "pattern": "^[A-Z]{3}$"
+                }
+              },
+              "required": [
+                "amountMinor",
+                "currency"
+              ],
+              "additionalProperties": false
+            },
+            "matches": {
+              "maxItems": 8,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "intentId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "within": {
+                    "type": "string",
+                    "enum": [
+                      "yes",
+                      "no",
+                      "unsure"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string",
+                    "maxLength": 500
+                  }
+                },
+                "required": [
+                  "intentId",
+                  "within",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "model": {
+              "type": "string",
+              "maxLength": 100
+            },
+            "ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "by",
+            "effect",
+            "reason",
+            "description"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "action",
+        "verdict"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "decision"
+  ],
+  "additionalProperties": false
+}

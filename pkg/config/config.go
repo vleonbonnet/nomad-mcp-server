@@ -16,6 +16,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -73,6 +74,17 @@ const (
 	EnvToolsets           = "NOMAD_MCP_TOOLSETS"
 	EnvLogFile            = "NOMAD_MCP_LOG_FILE"
 	EnvLogLevel           = "NOMAD_MCP_LOG_LEVEL"
+)
+
+// Variables for Adun's permission protocol. See docs/ADUN.md.
+const (
+	// EnvWriteToken is the Nomad token for mutating tools. Like NOMAD_TOKEN it
+	// has no flag, so it never appears in a process listing.
+	EnvWriteToken          = "NOMAD_MCP_WRITE_TOKEN"
+	EnvWorkspaceNamespace  = "NOMAD_MCP_WORKSPACE_NAMESPACE"
+	EnvPermissionAddr      = "NOMAD_MCP_PERMISSION_ADDR"
+	EnvPermissionTokenFile = "NOMAD_MCP_PERMISSION_TOKEN_FILE"
+	EnvHTTPTokenFile       = "NOMAD_MCP_HTTP_TOKEN_FILE"
 )
 
 // Defaults. Exported because the README, the tests, and the error messages all
@@ -150,6 +162,10 @@ const (
 	// offering them, so a server started before its Nomad does not come up
 	// missing half its catalog.
 	DefaultEnterprise = "auto"
+
+	// DefaultWorkspaceNamespace is Adun's own namespace. A job submitted there
+	// must respect rule 2; see pkg/workspace. An empty value turns the rule off.
+	DefaultWorkspaceNamespace = "agent"
 )
 
 // scope says which command a setting's flag is registered on.
@@ -238,6 +254,14 @@ var settings = []setting{
 	{"toolsets", EnvToolsets, kindString, DefaultToolsets, scopeRoot,
 		ToolsetsFlagUsage()},
 
+	// --- Adun -------------------------------------------------------------
+	{"workspace-namespace", EnvWorkspaceNamespace, kindString, DefaultWorkspaceNamespace, scopeRoot,
+		"Adun's own namespace. Jobs there must use Docker only, with no privileged mode, host volumes or host network. Empty turns the rule off"},
+	{"permission-addr", EnvPermissionAddr, kindString, "", scopeRoot,
+		"Loopback host:port for Adun's POST /permission check, for example 127.0.0.1:8090 (default: off)"},
+	{"permission-token-file", EnvPermissionTokenFile, kindString, "", scopeRoot,
+		"File holding the bearer token the permission check requires"},
+
 	// --- Logging ----------------------------------------------------------
 	{"log-file", EnvLogFile, kindString, "", scopeRoot,
 		"Path to a log file (default: stderr)"},
@@ -265,6 +289,8 @@ var settings = []setting{
 		"Global rate limit as rps:burst"},
 	{"mcp-rate-limit-session", EnvMCPRateLimitSess, kindString, DefaultRateLimitSess, scopeHTTP,
 		"Per-session rate limit as rps:burst"},
+	{"http-token-file", EnvHTTPTokenFile, kindString, "", scopeHTTP,
+		"File holding a bearer token the MCP endpoint requires (default: none)"},
 }
 
 // Config is the resolved configuration for one run of the server.
@@ -303,6 +329,14 @@ type Config struct {
 	HCDiagPath    string
 	HCDiagDest    string
 	HCDiagTimeout time.Duration
+
+	// Adun. WriteToken is the Nomad token for mutating tools; reads keep
+	// NomadToken. PermissionAddr turns on the /permission check.
+	WriteToken          string
+	WorkspaceNamespace  string
+	PermissionAddr      string
+	PermissionTokenFile string
+	HTTPTokenFile       string
 
 	// Logging.
 	LogFile  string
@@ -354,7 +388,11 @@ func RegisterFlags(rootCmd *cobra.Command, httpCmds ...*cobra.Command) error {
 		}
 	}
 
-	// NOMAD_TOKEN has no flag, so bind it to the environment directly.
+	// NOMAD_TOKEN and the write token have no flag, so bind them to the
+	// environment directly.
+	if err := viper.BindEnv("write-token", EnvWriteToken); err != nil {
+		return err
+	}
 	return viper.BindEnv("nomad-token", EnvNomadToken)
 }
 
@@ -415,6 +453,12 @@ func Load() (*Config, error) {
 		HCDiagDest:         strings.TrimSpace(viper.GetString("hcdiag-dest")),
 		Enterprise:         strings.ToLower(strings.TrimSpace(viper.GetString("enterprise"))),
 		Toolsets:           splitList(strings.ToLower(viper.GetString("toolsets"))),
+
+		WriteToken:          viper.GetString("write-token"),
+		WorkspaceNamespace:  strings.TrimSpace(viper.GetString("workspace-namespace")),
+		PermissionAddr:      strings.TrimSpace(viper.GetString("permission-addr")),
+		PermissionTokenFile: strings.TrimSpace(viper.GetString("permission-token-file")),
+		HTTPTokenFile:       strings.TrimSpace(viper.GetString("http-token-file")),
 
 		LogFile:  viper.GetString("log-file"),
 		LogLevel: viper.GetString("log-level"),
@@ -521,6 +565,60 @@ func (c *Config) Validate() error {
 			EnvNomadClientCert, EnvNomadClientKey)
 	}
 
+	return c.validatePermission()
+}
+
+// validatePermission checks the settings of Adun's permission check.
+//
+// The check promises Adun that reads never return secrets and that no tool
+// changes access control. A server that offered variable values, token secrets
+// or the ACL tools would break that promise, so it refuses to start instead.
+func (c *Config) validatePermission() error {
+	if c.PermissionAddr == "" {
+		if c.PermissionTokenFile != "" {
+			return fmt.Errorf("%s is set but %s is not", EnvPermissionTokenFile, EnvPermissionAddr)
+		}
+		return nil
+	}
+	if c.PermissionTokenFile == "" {
+		return fmt.Errorf("%s requires %s: the check refuses every caller without a token",
+			EnvPermissionAddr, EnvPermissionTokenFile)
+	}
+	if err := ValidateLoopbackAddr(c.PermissionAddr); err != nil {
+		return fmt.Errorf("invalid %s: %w", EnvPermissionAddr, err)
+	}
+	for _, refused := range []struct {
+		on   bool
+		name string
+	}{
+		{c.AllowVariableReads, EnvAllowVariableReads},
+		{c.AllowTokenSecrets, EnvAllowTokenSecrets},
+		{c.EnableACL, EnvEnableACL},
+	} {
+		if refused.on {
+			return fmt.Errorf("%s cannot be on with %s: Adun's agent must never read secrets "+
+				"or change access control through this server", refused.name, EnvPermissionAddr)
+		}
+	}
+	return nil
+}
+
+// ValidateLoopbackAddr accepts a host:port whose host is a loopback IP address.
+// A name such as localhost is refused, since it resolves through files and
+// services this server does not control.
+func ValidateLoopbackAddr(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%q is not host:port: %w", addr, err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("%q is not a loopback IP address such as 127.0.0.1 or ::1", host)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 0 || n > 65535 {
+		return fmt.Errorf("%q is not a port number", port)
+	}
 	return nil
 }
 

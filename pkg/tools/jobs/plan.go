@@ -5,6 +5,8 @@ package jobs
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/hashicorp/nomad/api"
@@ -29,10 +31,48 @@ const aclNote = "\n\nNote on permissions: although this changes nothing, Nomad c
 	"job-submission operation. A token with only read-job will be refused; it needs submit-job, " +
 	"plan-job or parse-job depending on the endpoint."
 
-// parseJobSpec turns the jobspec argument into an *api.Job, accepting HCL2 or
-// JSON. HCL is parsed server-side via /v1/jobs/parse, which is the only way to
-// get identical semantics to `nomad job run`.
-func parseJobSpec(nomad *api.Client, spec string, namespace string) (*api.Job, error) {
+// ErrNamespaceMismatch reports a specification that names another namespace
+// than the call targets. Nomad registers a job in the namespace of the request,
+// not the one in its body (verified on Nomad 2.1.1), so the two must agree for
+// the specification to mean what it says.
+type ErrNamespaceMismatch struct {
+	Spec, Target string
+}
+
+func (e *ErrNamespaceMismatch) Error() string {
+	return fmt.Sprintf("the job specification names namespace %q, but this call targets namespace %q. "+
+		"Pass namespace=%q, or change the specification, so that both agree",
+		e.Spec, e.Target, e.Spec)
+}
+
+// ParseJobSpec turns a jobspec argument into the *api.Job a write submits,
+// accepting HCL2 or JSON. Adun's permission check calls it too, so the check
+// inspects the job exactly as the tool would submit it.
+//
+// HCL is parsed server-side via /v1/jobs/parse, which is the only way to get
+// identical semantics to `nomad job run`. The parse request names the target
+// namespace, because Nomad checks the parse-job capability there: a token
+// scoped to one namespace cannot parse in the default one. The job's namespace
+// is set to the target namespace when the specification names none, and a
+// specification that names another one is refused.
+func ParseJobSpec(ctx context.Context, nomad *api.Client, spec string, namespace string) (*api.Job, error) {
+	job, err := parseSpec(ctx, nomad, spec, namespace)
+	if err != nil {
+		return nil, err
+	}
+	if job == nil {
+		return nil, fmt.Errorf("the job specification is empty")
+	}
+	if namespace != "" {
+		if job.Namespace != nil && *job.Namespace != "" && *job.Namespace != namespace {
+			return nil, &ErrNamespaceMismatch{Spec: *job.Namespace, Target: namespace}
+		}
+		job.Namespace = &namespace
+	}
+	return job, nil
+}
+
+func parseSpec(ctx context.Context, nomad *api.Client, spec, namespace string) (*api.Job, error) {
 	spec = strings.TrimSpace(spec)
 
 	// A leading brace means the caller sent the JSON job format. Nomad's parse
@@ -51,14 +91,13 @@ func parseJobSpec(nomad *api.Client, spec string, namespace string) (*api.Job, e
 		return &job, nil
 	}
 
-	job, err := nomad.Jobs().ParseHCL(spec, true)
-	if err != nil {
+	var job api.Job
+	q := (&api.WriteOptions{Namespace: namespace}).WithContext(ctx)
+	if _, err := nomad.Raw().Write("/v1/jobs/parse",
+		&api.JobsParseRequest{JobHCL: spec, Canonicalize: true}, &job, q); err != nil {
 		return nil, err
 	}
-	if job != nil && namespace != "" && (job.Namespace == nil || *job.Namespace == "") {
-		job.Namespace = &namespace
-	}
-	return job, nil
+	return &job, nil
 }
 
 // jobspecParam is the shared jobspec argument.
@@ -104,7 +143,7 @@ func ParseJobHCL(p *client.Provider) server.ServerTool {
 				return utils.ErrorResult(err.Error())
 			}
 
-			job, err := parseJobSpec(nomad, spec, namespace)
+			job, err := ParseJobSpec(ctx, nomad, spec, namespace)
 			if err != nil {
 				return utils.ErrorResult(parseFailure(err, p))
 			}
@@ -151,7 +190,7 @@ func ValidateJob(p *client.Provider) server.ServerTool {
 				return utils.ErrorResult(err.Error())
 			}
 
-			job, err := parseJobSpec(nomad, spec, namespace)
+			job, err := ParseJobSpec(ctx, nomad, spec, namespace)
 			if err != nil {
 				return utils.ErrorResult(parseFailure(err, p))
 			}
@@ -260,7 +299,7 @@ func planJob(ctx context.Context, req mcp.CallToolRequest, p *client.Provider) (
 		return utils.ErrorResult(err.Error())
 	}
 
-	job, err := parseJobSpec(nomad, spec, namespace)
+	job, err := ParseJobSpec(ctx, nomad, spec, namespace)
 	if err != nil {
 		return utils.ErrorResult(parseFailure(err, p))
 	}
@@ -425,6 +464,10 @@ func describeFailure(m *api.AllocationMetric) string {
 
 // parseFailure explains a jobspec that would not parse.
 func parseFailure(err error, p *client.Provider) string {
+	var mismatch *ErrNamespaceMismatch
+	if errors.As(err, &mismatch) {
+		return "Refused: " + mismatch.Error() + "."
+	}
 	msg := p.Redactor().Error(err)
 	if code, body, ok := utils.StatusCode(err); ok && code == 400 {
 		return "The job specification could not be parsed by Nomad: " + p.Redactor().String(body) +

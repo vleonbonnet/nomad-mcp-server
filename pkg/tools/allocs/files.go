@@ -143,6 +143,13 @@ func readFile(ctx context.Context, req mcp.CallToolRequest, p *client.Provider) 
 		return utils.ErrorResult("The 'path' argument is required. Use list_allocation_files to find one.")
 	}
 
+	if SecretPath(target) && !p.Config().AllowVariableReads {
+		return utils.ErrorResult(
+			"Refused: " + target + " is inside a task's secrets or private directory, which holds " +
+				"credentials. Reading it is disabled on this server, together with Nomad Variable " +
+				"values, and no other tool returns it, so do not retry.")
+	}
+
 	allocID, namespace, alloc, nomad, region, errMsg := allocContext(ctx, req, p)
 	if errMsg != "" {
 		return utils.ErrorResult(errMsg)
@@ -188,6 +195,21 @@ func readFile(ctx context.Context, req mcp.CallToolRequest, p *client.Provider) 
 	}
 
 	return utils.JSONResult(out)
+}
+
+// SecretPath reports whether an allocation path is inside a task's secrets or
+// private directory. Nomad writes workload identity tokens and rendered secrets
+// there. Any path segment counts, so "/web/../web/secrets/x" and "secrets/x"
+// match too.
+func SecretPath(target string) bool {
+	clean := path.Clean("/" + strings.ReplaceAll(target, `\`, "/"))
+	for _, seg := range strings.Split(clean, "/") {
+		switch strings.ToLower(seg) {
+		case "secrets", "private":
+			return true
+		}
+	}
+	return false
 }
 
 // allocContext resolves the arguments every filesystem tool needs.

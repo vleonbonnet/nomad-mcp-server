@@ -175,6 +175,10 @@ func editJob(ctx context.Context, req mcp.CallToolRequest, p *client.Provider) (
 		return planEdit(ctx, req, p, nomad, job, namespace, changes)
 	}
 
+	if msg := workspaceRefusal(p, namespace, job); msg != "" {
+		return utils.ErrorResult(msg)
+	}
+
 	resp, _, err := nomad.Jobs().Register(job, writeOpts(ctx, req, p, namespace))
 	if err != nil {
 		return utils.ErrorResult(utils.MapError(err, utils.ErrorContext{

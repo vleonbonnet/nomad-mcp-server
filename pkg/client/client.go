@@ -10,10 +10,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/hashicorp/go-cleanhttp"
 	"github.com/hashicorp/nomad/api"
 	"github.com/mark3labs/mcp-go/server"
 	log "github.com/sirupsen/logrus"
@@ -39,6 +43,7 @@ const (
 	ctxKeyToken     contextKey = "nomad-token"
 	ctxKeyNamespace contextKey = "nomad-namespace"
 	ctxKeyRegion    contextKey = "nomad-region"
+	ctxKeyWrite     contextKey = "nomad-write"
 )
 
 // sessionEntry caches a Nomad client alongside a hash of the token it was built
@@ -69,7 +74,7 @@ type Provider struct {
 	edition editionCache
 
 	// fallback serves calls that arrive without an MCP session, which happens
-	// in tests and in direct library use.
+	// in tests and in direct library use. It carries the read token.
 	fallback *api.Client
 }
 
@@ -77,7 +82,7 @@ type Provider struct {
 // settings, so that a malformed address or an unreadable CA file is reported at
 // startup rather than on the first tool call.
 func New(cfg *config.Config, logger *log.Logger) (*Provider, error) {
-	redactor := utils.NewRedactor(cfg.NomadToken)
+	redactor := utils.NewRedactor(cfg.NomadToken, cfg.WriteToken)
 
 	fallback, err := buildClient(cfg, cfg.NomadToken)
 	if err != nil {
@@ -134,15 +139,24 @@ func buildClient(cfg *config.Config, token string) (*api.Client, error) {
 
 // FromContext returns the Nomad client for the calling MCP session, building
 // one if this session has not been seen or if its token has changed.
+//
+// A mutating tool gets a client with the write token, when one is configured;
+// see WithWriteCredential. The cache keeps the two apart, so a session that
+// alternates reads and writes does not rebuild its client on every call.
 func (p *Provider) FromContext(ctx context.Context) (*api.Client, error) {
-	session := server.ClientSessionFromContext(ctx)
-	if session == nil {
+	token := p.resolveToken(ctx)
+
+	id := "\x00no-session"
+	if session := server.ClientSessionFromContext(ctx); session != nil {
+		// A 2026-07-28 request has a session of its own with an empty ID.
+		id = session.SessionID()
+	} else if token == p.cfg.NomadToken {
 		// No session: stdio before initialization, tests, or direct use.
 		return p.fallback, nil
 	}
-
-	id := session.SessionID()
-	token := p.resolveToken(ctx)
+	if writing(ctx) {
+		id += "\x00write"
+	}
 
 	if entry, ok := p.load(id); ok {
 		want := hashToken(token)
@@ -185,12 +199,62 @@ func (p *Provider) load(sessionID string) (*sessionEntry, bool) {
 }
 
 // resolveToken picks the token for this request: a per-request token from the
-// HTTP transport if one was supplied, otherwise the server's configured token.
+// HTTP transport if one was supplied, then the write token for a mutating tool,
+// then the server's configured token.
 func (p *Provider) resolveToken(ctx context.Context) string {
 	if v, ok := ctx.Value(ctxKeyToken).(string); ok && v != "" {
 		return v
 	}
+	if writing(ctx) && p.cfg.WriteToken != "" {
+		return p.cfg.WriteToken
+	}
 	return p.cfg.NomadToken
+}
+
+// NewReadClient builds a client with the read token whose requests give up
+// after timeout. The permission check must answer within a budget, and the
+// Nomad API client has no deadline of its own on some calls, such as parse.
+func (p *Provider) NewReadClient(timeout time.Duration) (*api.Client, error) {
+	c := api.DefaultConfig()
+	c.Address = p.cfg.NomadAddr
+	c.Region = p.cfg.NomadRegion
+	c.Namespace = p.cfg.NomadNamespace
+	c.SecretID = p.cfg.NomadToken
+
+	// The same transport api.NewClient builds for itself, plus the timeout.
+	httpClient := cleanhttp.DefaultPooledClient()
+	httpClient.Timeout = timeout
+	transport := httpClient.Transport.(*http.Transport)
+	transport.TLSHandshakeTimeout = timeout
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	transport.ForceAttemptHTTP2 = false
+	tlsConfig := &api.TLSConfig{
+		CACert:        p.cfg.NomadCACert,
+		CAPath:        p.cfg.NomadCAPath,
+		ClientCert:    p.cfg.NomadClientCert,
+		ClientKey:     p.cfg.NomadClientKey,
+		TLSServerName: p.cfg.NomadTLSServerName,
+		Insecure:      p.cfg.NomadSkipVerify,
+	}
+	if err := api.ConfigureTLS(httpClient, tlsConfig); err != nil {
+		return nil, fmt.Errorf("failed to configure TLS for Nomad: %s", p.redactor.Error(err))
+	}
+	c.HttpClient = httpClient
+	c.TLSConfig = tlsConfig
+
+	client, err := api.NewClient(c)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build Nomad client: %s", p.redactor.Error(err))
+	}
+	return client, nil
+}
+
+// WorkspaceNamespace returns Adun's own namespace, or "" when rule 2 is off.
+func (p *Provider) WorkspaceNamespace() string { return p.cfg.WorkspaceNamespace }
+
+// InWorkspace reports whether a namespace is Adun's own.
+func (p *Provider) InWorkspace(namespace string) bool {
+	return p.cfg.WorkspaceNamespace != "" && namespace == p.cfg.WorkspaceNamespace
 }
 
 // ResolveNamespace determines which namespace a tool call should target and
@@ -271,6 +335,17 @@ func hashToken(token string) [32]byte {
 // HTTP middleware, and by tests.
 func WithToken(ctx context.Context, token string) context.Context {
 	return context.WithValue(ctx, ctxKeyToken, token)
+}
+
+// WithWriteCredential returns a context whose Nomad client carries the write
+// token. The read-only gate sets it for every mutating tool.
+func WithWriteCredential(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ctxKeyWrite, true)
+}
+
+func writing(ctx context.Context) bool {
+	v, _ := ctx.Value(ctxKeyWrite).(bool)
+	return v
 }
 
 // WithNamespace returns a context carrying a per-request namespace.

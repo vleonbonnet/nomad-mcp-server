@@ -1,0 +1,38 @@
+{
+  "$id": "https://github.com/vleonbonnet/adun/packages/protocol/schema/permission-grant-request.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "v": {
+      "type": "number",
+      "const": 1
+    },
+    "op": {
+      "type": "string",
+      "const": "grant"
+    },
+    "harness": {
+      "type": "string",
+      "enum": [
+        "opencode",
+        "claude"
+      ]
+    },
+    "pending": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "session": {
+      "type": "string",
+      "maxLength": 200
+    }
+  },
+  "required": [
+    "v",
+    "op",
+    "harness",
+    "pending",
+    "session"
+  ]
+}

@@ -172,7 +172,9 @@ func (g *Gate) Middleware() server.ToolHandlerMiddleware {
 				return mcp.NewToolResultError(destructiveRefusalMessage(name)), nil
 			}
 
-			return next(ctx, req)
+			// A permitted write carries the write token, so a token scoped to
+			// Adun's namespace backs every change this server makes.
+			return next(WithWriteCredential(ctx), req)
 		}
 	}
 }

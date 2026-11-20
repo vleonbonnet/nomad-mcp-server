@@ -1,0 +1,3 @@
+These files are copies of Adun's protocol JSON Schemas, from https://github.com/vleonbonnet/adun at packages/protocol/schema/, commit c038c23cc887f88b84ce227fdab74e9b643d1507 (2026-11-20).
+
+Do not edit them here. Run scripts/sync-adun-schemas.sh to copy them again, then run go test ./pkg/permission/.

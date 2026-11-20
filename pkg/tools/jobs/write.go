@@ -67,9 +67,12 @@ func RunJob(p *client.Provider) server.ServerTool {
 				return utils.ErrorResult(err.Error())
 			}
 
-			job, err := parseJobSpec(nomad, spec, namespace)
+			job, err := ParseJobSpec(ctx, nomad, spec, namespace)
 			if err != nil {
 				return utils.ErrorResult(parseFailure(err, p))
+			}
+			if msg := workspaceRefusal(p, namespace, job); msg != "" {
+				return utils.ErrorResult(msg)
 			}
 
 			// Whether this is a create or an update changes what the operator
@@ -221,6 +224,11 @@ func ScaleTaskGroup(p *client.Provider) server.ServerTool {
 				return utils.ErrorResult(err.Error())
 			}
 
+			region := p.ResolveRegion(ctx, req.GetString("region", ""))
+			if msg := storedJobRefusal(p, nomad, namespace, region, jobID, nil); msg != "" {
+				return utils.ErrorResult(msg)
+			}
+
 			message := req.GetString("message", "scaled via nomad-mcp-server")
 			resp, _, err := nomad.Jobs().Scale(jobID, group, &count, message, false, nil,
 				writeOpts(ctx, req, p, namespace))
@@ -278,6 +286,12 @@ func RevertJobVersion(p *client.Provider) server.ServerTool {
 			nomad, err := p.FromContext(ctx)
 			if err != nil {
 				return utils.ErrorResult(err.Error())
+			}
+
+			region := p.ResolveRegion(ctx, req.GetString("region", ""))
+			target := uint64(version)
+			if msg := storedJobRefusal(p, nomad, namespace, region, jobID, &target); msg != "" {
+				return utils.ErrorResult(msg)
 			}
 
 			resp, _, err := nomad.Jobs().Revert(jobID, uint64(version), nil,
@@ -342,6 +356,11 @@ func DispatchParameterizedJob(p *client.Provider) server.ServerTool {
 			nomad, err := p.FromContext(ctx)
 			if err != nil {
 				return utils.ErrorResult(err.Error())
+			}
+
+			region := p.ResolveRegion(ctx, req.GetString("region", ""))
+			if msg := storedJobRefusal(p, nomad, namespace, region, jobID, nil); msg != "" {
+				return utils.ErrorResult(msg)
 			}
 
 			meta := map[string]string{}
@@ -417,6 +436,11 @@ func ForcePeriodicJob(p *client.Provider) server.ServerTool {
 			nomad, err := p.FromContext(ctx)
 			if err != nil {
 				return utils.ErrorResult(err.Error())
+			}
+
+			region := p.ResolveRegion(ctx, req.GetString("region", ""))
+			if msg := storedJobRefusal(p, nomad, namespace, region, jobID, nil); msg != "" {
+				return utils.ErrorResult(msg)
 			}
 
 			childID, _, err := nomad.Jobs().PeriodicForce(jobID, writeOpts(ctx, req, p, namespace))

@@ -1,0 +1,400 @@
+// Copyright (c) 2026 suyash1603
+// SPDX-License-Identifier: MPL-2.0
+
+package permission
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/hashicorp/nomad/api"
+	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/suyash1603/nomad-mcp-server/pkg/tools/allocs"
+	"github.com/suyash1603/nomad-mcp-server/pkg/tools/jobs"
+	"github.com/suyash1603/nomad-mcp-server/pkg/workspace"
+)
+
+// assessment is what the check learned about one call, before it becomes an
+// answer. The fields that matter depend on access.
+type assessment struct {
+	access string
+
+	// deny ends the check: the server would refuse the call anyway, or the
+	// call would break a rule of Adun's.
+	deny string
+
+	// action names the change for Val, such as "Stop job web".
+	action string
+	// resource is what an "always" approval saves.
+	resource string
+
+	// namespace is the target of a namespaced write. known is false when the
+	// check could not learn it, and why says why.
+	namespace string
+	known     bool
+	why       string
+
+	// cluster marks a write to the cluster itself: nodes, servers, namespaces,
+	// node pools, quotas and policies.
+	cluster bool
+	// host marks a write to the server's own host, which is neither Adun's
+	// workspace nor the cluster.
+	host bool
+
+	deletes bool
+	revokes bool
+
+	// inspect asks for rule 2 to be applied to job. jobErr says why the job
+	// could not be read, when it could not.
+	inspect bool
+	job     *api.Job
+	jobErr  error
+}
+
+// assessor reads one tool's input and the cluster's state.
+type assessor func(ctx context.Context, c *Checker, in input) assessment
+
+// assessors holds every tool that needs more than the default for its
+// annotation. A mutating tool missing from this table is denied, so a write
+// tool added upstream cannot pass the check before it is classified here. A
+// read-only tool missing from it is a plain read.
+var assessors = map[string]assessor{
+	// Reads that disclose secrets or reach access control.
+	"read_variable": func(_ context.Context, c *Checker, in input) assessment {
+		if in.req.GetBool("keys_only", false) {
+			return assessment{access: accessRead}
+		}
+		return assessment{access: accessRead, deny: "Reading Nomad Variable values is off on this " +
+			"server, because they hold secrets. Call read_variable with keys_only=true to see the keys."}
+	},
+	"read_allocation_file": func(_ context.Context, c *Checker, in input) assessment {
+		if allocs.SecretPath(in.req.GetString("path", "")) {
+			return assessment{access: accessRead, deny: "That path is inside a task's secrets or " +
+				"private directory, which holds credentials. Reading it is off on this server."}
+		}
+		return assessment{access: accessRead}
+	},
+	"list_acl_policies": aclTool(false, false),
+	"read_acl_policy":   aclTool(false, false),
+	"list_acl_tokens":   aclTool(false, false),
+	"read_acl_token":    aclTool(false, false),
+	"list_acl_roles":    aclTool(false, false),
+	"read_acl_role":     aclTool(false, false),
+	"write_acl_policy":  aclTool(true, true),
+	"create_acl_token":  aclTool(true, false),
+	"update_acl_token":  aclTool(true, true),
+	"create_acl_role":   aclTool(true, false),
+	"update_acl_role":   aclTool(true, true),
+
+	// collect_hcdiag is annotated read-only, because it changes nothing in
+	// the cluster. It runs a binary and writes a bundle on this server's host,
+	// which is a write of another kind.
+	"collect_hcdiag": func(_ context.Context, c *Checker, _ input) assessment {
+		if !c.p.Config().EnableHCDiag {
+			return assessment{access: accessWrite, host: true,
+				deny: "collect_hcdiag is off on this server."}
+		}
+		return assessment{access: accessWrite, host: true, action: "Run hcdiag and write a support " +
+			"bundle on the Nomad MCP server's host", resource: "nomad:host/hcdiag"}
+	},
+
+	// edit_job with dry_run plans the change and submits nothing.
+	"edit_job": func(ctx context.Context, c *Checker, in input) assessment {
+		if in.req.GetBool("dry_run", false) {
+			return assessment{access: accessRead}
+		}
+		return c.storedJob(ctx, in, "Change job %q", nil)
+	},
+
+	"run_job": func(ctx context.Context, c *Checker, in input) assessment {
+		a := c.namespaced(in, "Submit a job", "")
+		if a.deny != "" {
+			return a
+		}
+		spec := in.req.GetString("jobspec", "")
+		if strings.TrimSpace(spec) == "" {
+			a.deny = "The 'jobspec' argument is required."
+			return a
+		}
+		a.inspect = true
+		job, err := c.parse(ctx, spec, a.namespace)
+		var mismatch *jobs.ErrNamespaceMismatch
+		switch {
+		case errors.As(err, &mismatch):
+			a.deny = "The tool would refuse this call: " + mismatch.Error() + "."
+			return a
+		case err != nil:
+			a.jobErr = err
+			return a
+		}
+		a.job = job
+		id := deref(job.ID)
+		a.action = fmt.Sprintf("Submit job %q", id)
+		a.resource = resource(a.namespace, "job", id)
+		return a
+	},
+	"stop_job": func(_ context.Context, c *Checker, in input) assessment {
+		a := c.namespaced(in, "Stop job %q", "job")
+		if in.req.GetBool("purge", false) {
+			a.deletes = true
+			a.action = fmt.Sprintf("Stop and purge job %q, deleting its history", in.req.GetString("job_id", ""))
+		}
+		return a
+	},
+	"scale_task_group": func(ctx context.Context, c *Checker, in input) assessment {
+		action := fmt.Sprintf("Scale group %q of job %%q to %d", in.req.GetString("task_group", ""),
+			in.req.GetInt("count", -1))
+		return c.storedJob(ctx, in, action, nil)
+	},
+	"revert_job_version": func(ctx context.Context, c *Checker, in input) assessment {
+		v := in.req.GetInt("version", -1)
+		if v < 0 {
+			a := c.namespaced(in, "Revert job %q", "job")
+			a.deny = "The 'version' argument is required."
+			return a
+		}
+		version := uint64(v)
+		return c.storedJob(ctx, in, fmt.Sprintf("Revert job %%q to version %d", v), &version)
+	},
+	"dispatch_parameterized_job": func(ctx context.Context, c *Checker, in input) assessment {
+		return c.storedJob(ctx, in, "Dispatch an instance of job %q", nil)
+	},
+	"force_periodic_job": func(ctx context.Context, c *Checker, in input) assessment {
+		return c.storedJob(ctx, in, "Run periodic job %q now", nil)
+	},
+
+	"restart_allocation": allocWrite("Restart allocation %q"),
+	"stop_allocation":    allocWrite("Stop allocation %q"),
+	"signal_allocation": func(ctx context.Context, c *Checker, in input) assessment {
+		return allocWrite(fmt.Sprintf("Send signal %q to allocation %%q", in.req.GetString("signal", "")))(ctx, c, in)
+	},
+
+	"promote_deployment":          deploymentWrite("Promote deployment %q", true),
+	"fail_deployment":             deploymentWrite("Fail deployment %q", false),
+	"pause_deployment":            deploymentWrite("Pause or resume deployment %q", false),
+	"unblock_deployment":          deploymentWrite("Unblock deployment %q", true),
+	"set_deployment_alloc_health": deploymentWrite("Set allocation health in deployment %q", true),
+
+	"write_variable": func(_ context.Context, c *Checker, in input) assessment {
+		a := c.namespaced(in, "Write variable %q", "variable")
+		a.action = fmt.Sprintf("Write variable %q", in.req.GetString("path", ""))
+		a.resource = resource(a.namespace, "variable", in.req.GetString("path", ""))
+		return a
+	},
+	"delete_variable": func(_ context.Context, c *Checker, in input) assessment {
+		a := c.namespaced(in, "Delete variable %q", "variable")
+		a.action = fmt.Sprintf("Delete variable %q", in.req.GetString("path", ""))
+		a.resource = resource(a.namespace, "variable", in.req.GetString("path", ""))
+		a.deletes = true
+		return a
+	},
+
+	// Writes to the cluster itself.
+	"drain_node":               clusterWrite("Drain node %q", "node", "node_id", false),
+	"set_node_eligibility":     clusterWrite("Change the scheduling eligibility of node %q", "node", "node_id", false),
+	"restart_node_allocations": clusterWrite("Restart the allocations of every namespace on node %q", "node", "node_id", false),
+	"force_evaluate_node":      clusterWrite("Force an evaluation of node %q", "node", "node_id", false),
+	"set_node_meta":            clusterWrite("Change the metadata of node %q", "node", "node_id", false),
+	"purge_node":               clusterWrite("Purge node %q from the cluster", "node", "node_id", true),
+	"create_namespace":         clusterWrite("Create or update namespace %q", "namespace", "name", false),
+	"delete_namespace":         clusterWrite("Delete namespace %q", "namespace", "name", true),
+	"create_node_pool":         clusterWrite("Create or update node pool %q", "node-pool", "name", false),
+	"delete_node_pool":         clusterWrite("Delete node pool %q", "node-pool", "name", true),
+	"set_scheduler_config":     clusterWrite("Change the scheduler configuration", "scheduler", "", false),
+	"set_autopilot_config":     clusterWrite("Change the Autopilot configuration", "autopilot", "", false),
+	"remove_raft_peer":         clusterWrite("Remove server %q from the Raft cluster", "raft-peer", "peer_id", true),
+	"transfer_leadership":      clusterWrite("Transfer Raft leadership to server %q", "raft-peer", "peer_id", false),
+	"create_quota":             clusterWrite("Create or update quota %q", "quota", "name", false),
+	"delete_quota":             clusterWrite("Delete quota %q", "quota", "name", true),
+	"write_sentinel_policy":    clusterWrite("Write Sentinel policy %q", "sentinel-policy", "name", false),
+	"delete_sentinel_policy":   clusterWrite("Delete Sentinel policy %q", "sentinel-policy", "name", true),
+	"apply_recommendations":    clusterWrite("Apply resource recommendations to jobs", "recommendations", "", false),
+	"dismiss_recommendations":  clusterWrite("Dismiss resource recommendations", "recommendations", "", false),
+}
+
+// input is a tool call's arguments in the form the tool handlers read them, so
+// that the check resolves every argument exactly as the tool will.
+type input struct {
+	tool string
+	req  mcp.CallToolRequest
+}
+
+func newInput(tool string, args map[string]any) input {
+	var req mcp.CallToolRequest
+	req.Params.Name = tool
+	req.Params.Arguments = args
+	return input{tool: tool, req: req}
+}
+
+// namespaced starts the assessment of a write whose target namespace is the
+// call's namespace argument. The permission check refuses the per-request
+// namespace header, so the argument and the server's default are all there is.
+func (c *Checker) namespaced(in input, action, kind string) assessment {
+	ns, err := c.p.ResolveNamespace(context.Background(), in.req.GetString("namespace", ""))
+	if err != nil {
+		return assessment{access: accessWrite, deny: "The tool would refuse this call: " + err.Error() + "."}
+	}
+	a := assessment{access: accessWrite, namespace: ns, known: true}
+	if kind != "" {
+		id := in.req.GetString(idArg(kind), "")
+		a.action = fmt.Sprintf(action, id)
+		a.resource = resource(ns, kind, id)
+	} else {
+		a.action = action
+	}
+	return a
+}
+
+// storedJob assesses a write that runs more of a job Nomad already holds. The
+// job, or the version named, is read and checked against rule 2.
+func (c *Checker) storedJob(ctx context.Context, in input, action string, version *uint64) assessment {
+	a := c.namespaced(in, action, "job")
+	if a.deny != "" {
+		return a
+	}
+	id := in.req.GetString("job_id", "")
+	if id == "" {
+		a.deny = "The 'job_id' argument is required."
+		return a
+	}
+	a.inspect = true
+	q := c.query(ctx, a.namespace, in)
+	if version != nil {
+		a.job, a.jobErr = workspace.JobVersion(c.nomad, id, *version, q)
+	} else {
+		a.job, a.jobErr = workspace.CurrentJob(c.nomad, id, q)
+	}
+	return a
+}
+
+func allocWrite(action string) assessor {
+	return func(ctx context.Context, c *Checker, in input) assessment {
+		a := c.namespaced(in, action, "alloc")
+		if a.deny != "" {
+			return a
+		}
+		id := in.req.GetString("alloc_id", "")
+		alloc, _, err := c.nomad.Allocations().Info(id, c.query(ctx, a.namespace, in))
+		if err != nil || alloc == nil {
+			a.known = false
+			a.why = "the allocation could not be read to learn its namespace"
+			return a
+		}
+		if msg := mismatch(c, "allocation", a.namespace, alloc.Namespace); msg != "" {
+			a.deny = msg
+			return a
+		}
+		a.namespace = alloc.Namespace
+		a.action = fmt.Sprintf(action, id) + fmt.Sprintf(" of job %q", alloc.JobID)
+		a.resource = resource(alloc.Namespace, "alloc", id)
+		return a
+	}
+}
+
+func deploymentWrite(action string, advance bool) assessor {
+	return func(ctx context.Context, c *Checker, in input) assessment {
+		a := c.namespaced(in, action, "deployment")
+		if a.deny != "" {
+			return a
+		}
+		id := in.req.GetString("deployment_id", "")
+		q := c.query(ctx, a.namespace, in)
+		d, _, err := c.nomad.Deployments().Info(id, q)
+		if err != nil || d == nil {
+			a.known = false
+			a.why = "the deployment could not be read to learn its namespace"
+			return a
+		}
+		if msg := mismatch(c, "deployment", a.namespace, d.Namespace); msg != "" {
+			a.deny = msg
+			return a
+		}
+		a.namespace = d.Namespace
+		a.action = fmt.Sprintf(action, id) + fmt.Sprintf(" of job %q", d.JobID)
+		a.resource = resource(d.Namespace, "deployment", id)
+		if advance {
+			a.inspect = true
+			a.job, a.jobErr = workspace.JobVersion(c.nomad, d.JobID, d.JobVersion, q)
+		}
+		return a
+	}
+}
+
+func clusterWrite(action, kind, arg string, deletes bool) assessor {
+	return func(_ context.Context, _ *Checker, in input) assessment {
+		a := assessment{access: accessWrite, cluster: true, deletes: deletes,
+			action: action, resource: "nomad:cluster/" + kind}
+		if arg != "" {
+			name := in.req.GetString(arg, "")
+			a.action = fmt.Sprintf(action, name)
+			a.resource += "/" + name
+		}
+		return a
+	}
+}
+
+func aclTool(write, revokes bool) assessor {
+	return func(_ context.Context, _ *Checker, _ input) assessment {
+		a := assessment{access: accessRead, deny: "The ACL tools are off on this server: Adun " +
+			"must not read tokens or change who may use the cluster."}
+		if write {
+			a.access = accessWrite
+			a.cluster = true
+			a.revokes = revokes
+		}
+		return a
+	}
+}
+
+// mismatch refuses an object in another namespace than the call names, when
+// either is Adun's namespace. The tool refuses it the same way.
+func mismatch(c *Checker, kind, requested, actual string) string {
+	if requested == actual || (!c.p.InWorkspace(requested) && !c.p.InWorkspace(actual)) {
+		return ""
+	}
+	return fmt.Sprintf("The tool would refuse this call: this %s is in namespace %q, not %q.",
+		kind, actual, requested)
+}
+
+// query builds the read options for one lookup, bounded by the check's budget.
+func (c *Checker) query(ctx context.Context, namespace string, in input) *api.QueryOptions {
+	q := &api.QueryOptions{
+		Namespace: namespace,
+		Region:    c.p.ResolveRegion(context.Background(), in.req.GetString("region", "")),
+	}
+	return q.WithContext(ctx)
+}
+
+// parse turns a specification into the job the tool would submit. HCL goes to
+// Nomad's parse endpoint with the read token, bounded by the check's budget.
+func (c *Checker) parse(ctx context.Context, spec, namespace string) (*api.Job, error) {
+	return jobs.ParseJobSpec(ctx, c.nomad, spec, namespace)
+}
+
+func idArg(kind string) string {
+	switch kind {
+	case "job":
+		return "job_id"
+	case "alloc":
+		return "alloc_id"
+	case "deployment":
+		return "deployment_id"
+	case "variable":
+		return "path"
+	}
+	return kind
+}
+
+func resource(namespace, kind, id string) string {
+	return "nomad:" + namespace + "/" + kind + "/" + id
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}

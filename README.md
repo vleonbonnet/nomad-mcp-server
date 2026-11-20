@@ -17,6 +17,10 @@ It is built as a sibling of HashiCorp's
 transports, same environment variables, same shape of configuration — so anyone
 who has deployed that one already knows how to deploy this.
 
+## This fork
+
+This is Val's fork for Adun, his personal agent. It adds Adun's `POST /permission` check, rule 2 for the `agent` namespace, a scoped write token, and MCP protocol `2026-07-28`. See [docs/ADUN.md](docs/ADUN.md).
+
 ```
 "Why isn't the payments-api job placing?"
 
@@ -751,6 +755,7 @@ the reason it exists rather than a claim that the alternatives are wrong:
 | [docs/TESTING.md](docs/TESTING.md) | The full copy-pasteable test script, every path |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model: token scope, prompt injection, what a compromised client gets |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Guided tour of the codebase, layer by layer |
+| [docs/ADUN.md](docs/ADUN.md) | Adun's permission check, the `agent` namespace and the two tokens |
 
 ---
 

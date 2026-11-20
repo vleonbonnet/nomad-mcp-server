@@ -12,6 +12,7 @@ import (
 
 	"github.com/suyash1603/nomad-mcp-server/pkg/client"
 	"github.com/suyash1603/nomad-mcp-server/pkg/utils"
+	"github.com/suyash1603/nomad-mcp-server/pkg/workspace"
 )
 
 // deploymentArgs resolves the arguments shared by the deployment write tools.
@@ -78,6 +79,9 @@ func PromoteDeployment(p *client.Provider) server.ServerTool {
 			nomad, err := p.FromContext(ctx)
 			if err != nil {
 				return utils.ErrorResult(err.Error())
+			}
+			if msg := workspaceRefusal(p, nomad, id, namespace, w, true); msg != "" {
+				return utils.ErrorResult(msg)
 			}
 
 			groups := utils.StringSlice(req, "task_groups")
@@ -146,6 +150,9 @@ func FailDeployment(p *client.Provider) server.ServerTool {
 			if err != nil {
 				return utils.ErrorResult(err.Error())
 			}
+			if msg := workspaceRefusal(p, nomad, id, namespace, w, false); msg != "" {
+				return utils.ErrorResult(msg)
+			}
 
 			resp, _, err := nomad.Deployments().Fail(id, w)
 			if err != nil {
@@ -212,6 +219,9 @@ func PauseDeployment(p *client.Provider) server.ServerTool {
 			nomad, err := p.FromContext(ctx)
 			if err != nil {
 				return utils.ErrorResult(err.Error())
+			}
+			if msg := workspaceRefusal(p, nomad, id, namespace, w, false); msg != "" {
+				return utils.ErrorResult(msg)
 			}
 
 			pause := req.GetBool("pause", true)
@@ -280,6 +290,9 @@ func UnblockDeployment(p *client.Provider) server.ServerTool {
 			nomad, err := p.FromContext(ctx)
 			if err != nil {
 				return utils.ErrorResult(err.Error())
+			}
+			if msg := workspaceRefusal(p, nomad, id, namespace, w, true); msg != "" {
+				return utils.ErrorResult(msg)
 			}
 
 			resp, _, err := nomad.Deployments().Unblock(id, w)
@@ -362,6 +375,9 @@ func SetDeploymentAllocHealth(p *client.Provider) server.ServerTool {
 			if err != nil {
 				return utils.ErrorResult(err.Error())
 			}
+			if msg := workspaceRefusal(p, nomad, id, namespace, w, true); msg != "" {
+				return utils.ErrorResult(msg)
+			}
 
 			resp, _, err := nomad.Deployments().SetAllocHealth(id, healthy, unhealthy, w)
 			if err != nil {
@@ -399,6 +415,48 @@ func SetDeploymentAllocHealth(p *client.Provider) server.ServerTool {
 			return utils.JSONResult(out)
 		},
 	}
+}
+
+// workspaceRefusal checks a deployment write against Adun's namespace.
+//
+// It refuses a deployment in another namespace than the call names, when
+// either is Adun's, because Adun's permission check judged the deployment's
+// real namespace. With advance set, the call lets a job version roll out, so
+// that version must also respect rule 2 when the deployment is in Adun's
+// namespace. A deployment that cannot be read is refused in that case too.
+func workspaceRefusal(p *client.Provider, nomad *api.Client, id, namespace string, w *api.WriteOptions, advance bool) string {
+	if p.WorkspaceNamespace() == "" {
+		return ""
+	}
+	q := &api.QueryOptions{Namespace: namespace, Region: w.Region}
+	d, _, err := nomad.Deployments().Info(id, q)
+	if err != nil || d == nil {
+		if !p.InWorkspace(namespace) {
+			return ""
+		}
+		msg := "the deployment was not found"
+		if err != nil {
+			msg = p.Redactor().Error(err)
+		}
+		return "Refused: namespace " + namespace + " is Adun's workspace, and the deployment " +
+			"could not be read to check it: " + msg
+	}
+	if d.Namespace != namespace && (p.InWorkspace(namespace) || p.InWorkspace(d.Namespace)) {
+		return "Refused: this deployment is in namespace " + d.Namespace + ", not " + namespace +
+			". Call again with namespace=" + d.Namespace + "."
+	}
+	if !advance || !p.InWorkspace(d.Namespace) {
+		return ""
+	}
+	job, err := workspace.JobVersion(nomad, d.JobID, d.JobVersion, q)
+	if err != nil {
+		return "Refused: namespace " + namespace + " is Adun's workspace, and the job version this " +
+			"deployment rolls out could not be read to check it: " + p.Redactor().Error(err)
+	}
+	if report := workspace.Inspect(job); !report.Allowed() {
+		return workspace.RefusalMessage(namespace, report)
+	}
+	return ""
 }
 
 // join concatenates s with sep. The deployment tools name a handful of task
