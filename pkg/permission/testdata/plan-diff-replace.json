@@ -1,0 +1,657 @@
+{
+ "Type": "Edited",
+ "ID": "web",
+ "Fields": null,
+ "Objects": null,
+ "TaskGroups": [
+  {
+   "Type": "Edited",
+   "Name": "web",
+   "Fields": [
+    {
+     "Type": "Edited",
+     "Name": "Count",
+     "Old": "2",
+     "New": "3",
+     "Annotations": [
+      "forces create"
+     ]
+    }
+   ],
+   "Objects": [
+    {
+     "Type": "Deleted",
+     "Name": "Constraint",
+     "Fields": [
+      {
+       "Type": "Deleted",
+       "Name": "LTarget",
+       "Old": "${attr.plugins.cni.version.bridge}",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "Operand",
+       "Old": "semver",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "RTarget",
+       "Old": ">= 0.4.0",
+       "New": "",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Deleted",
+     "Name": "Constraint",
+     "Fields": [
+      {
+       "Type": "Deleted",
+       "Name": "LTarget",
+       "Old": "${attr.plugins.cni.version.firewall}",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "Operand",
+       "Old": "semver",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "RTarget",
+       "Old": ">= 0.4.0",
+       "New": "",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Deleted",
+     "Name": "Constraint",
+     "Fields": [
+      {
+       "Type": "Deleted",
+       "Name": "LTarget",
+       "Old": "${attr.plugins.cni.version.host-local}",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "Operand",
+       "Old": "semver",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "RTarget",
+       "Old": ">= 0.4.0",
+       "New": "",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Deleted",
+     "Name": "Constraint",
+     "Fields": [
+      {
+       "Type": "Deleted",
+       "Name": "LTarget",
+       "Old": "${attr.plugins.cni.version.loopback}",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "Operand",
+       "Old": "semver",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "RTarget",
+       "Old": ">= 0.4.0",
+       "New": "",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Deleted",
+     "Name": "Constraint",
+     "Fields": [
+      {
+       "Type": "Deleted",
+       "Name": "LTarget",
+       "Old": "${attr.plugins.cni.version.portmap}",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "Operand",
+       "Old": "semver",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "RTarget",
+       "Old": ">= 0.4.0",
+       "New": "",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "Network",
+     "Fields": [
+      {
+       "Type": "None",
+       "Name": "Hostname",
+       "Old": "",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Mode",
+       "Old": "",
+       "New": "host",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Deleted",
+     "Name": "Network",
+     "Fields": [
+      {
+       "Type": "None",
+       "Name": "Hostname",
+       "Old": "",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "Mode",
+       "Old": "bridge",
+       "New": "",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Deleted",
+     "Name": "Volume",
+     "Fields": [
+      {
+       "Type": "None",
+       "Name": "AccessMode",
+       "Old": "",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "None",
+       "Name": "AttachmentMode",
+       "Old": "",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "Name",
+       "Old": "data",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "PerAlloc",
+       "Old": "false",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "ReadOnly",
+       "Old": "false",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "Source",
+       "Old": "data",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "Sticky",
+       "Old": "false",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "Type",
+       "Old": "host",
+       "New": "",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    }
+   ],
+   "Tasks": [
+    {
+     "Type": "Edited",
+     "Name": "app",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "Env[NEWKEY]",
+       "Old": "",
+       "New": "b",
+       "Annotations": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "Env[PLAIN]",
+       "Old": "a",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Edited",
+       "Name": "Env[SECRET_TOKEN]",
+       "Old": "hunter2-old",
+       "New": "hunter2-new",
+       "Annotations": null
+      }
+     ],
+     "Objects": [
+      {
+       "Type": "Edited",
+       "Name": "Config",
+       "Fields": [
+        {
+         "Type": "None",
+         "Name": "args[0]",
+         "Old": "-g",
+         "New": "-g",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "args[1]",
+         "Old": "daemon off;",
+         "New": "daemon off;",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "args[2]",
+         "Old": "",
+         "New": "-q",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "cap_add[0]",
+         "Old": "",
+         "New": "NET_ADMIN",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "command",
+         "Old": "nginx",
+         "New": "nginx",
+         "Annotations": null
+        },
+        {
+         "Type": "Edited",
+         "Name": "image",
+         "Old": "nginx:1.26",
+         "New": "nginx:1.27",
+         "Annotations": null
+        },
+        {
+         "Type": "Edited",
+         "Name": "privileged",
+         "Old": "false",
+         "New": "true",
+         "Annotations": null
+        }
+       ],
+       "Objects": null
+      },
+      {
+       "Type": "Edited",
+       "Name": "Resources",
+       "Fields": [
+        {
+         "Type": "Edited",
+         "Name": "CPU",
+         "Old": "100",
+         "New": "200",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "Cores",
+         "Old": "0",
+         "New": "0",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "DiskMB",
+         "Old": "0",
+         "New": "0",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "IOPS",
+         "Old": "0",
+         "New": "0",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "MemoryMB",
+         "Old": "64",
+         "New": "64",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "MemoryMaxMB",
+         "Old": "0",
+         "New": "0",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "SecretsMB",
+         "Old": "0",
+         "New": "0",
+         "Annotations": null
+        }
+       ],
+       "Objects": null
+      },
+      {
+       "Type": "Edited",
+       "Name": "Template",
+       "Fields": [
+        {
+         "Type": "None",
+         "Name": "ChangeMode",
+         "Old": "restart",
+         "New": "restart",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "ChangeSignal",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "DestPath",
+         "Old": "local/app.conf",
+         "New": "local/app.conf",
+         "Annotations": null
+        },
+        {
+         "Type": "Edited",
+         "Name": "EmbeddedTmpl",
+         "Old": "x={{ env \"PLAIN\" }}",
+         "New": "y={{ env \"PLAIN\" }}",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "Envvars",
+         "Old": "false",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "ErrMissingKey",
+         "Old": "false",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "LeftDelim",
+         "Old": "{{",
+         "New": "{{",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "Once",
+         "Old": "false",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "Perms",
+         "Old": "0644",
+         "New": "0644",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "RightDelim",
+         "Old": "}}",
+         "New": "}}",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "SourcePath",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "Splay",
+         "Old": "5000000000",
+         "New": "5000000000",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "VaultGrace",
+         "Old": "0",
+         "New": "0",
+         "Annotations": null
+        }
+       ],
+       "Objects": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Template",
+       "Fields": [
+        {
+         "Type": "Added",
+         "Name": "ChangeMode",
+         "Old": "",
+         "New": "restart",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "ChangeSignal",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "DestPath",
+         "Old": "",
+         "New": "local/other.conf",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "EmbeddedTmpl",
+         "Old": "",
+         "New": "z",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Envvars",
+         "Old": "",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "ErrMissingKey",
+         "Old": "",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "LeftDelim",
+         "Old": "",
+         "New": "{{",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Once",
+         "Old": "",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Perms",
+         "Old": "",
+         "New": "0644",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "RightDelim",
+         "Old": "",
+         "New": "}}",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "SourcePath",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Splay",
+         "Old": "",
+         "New": "5000000000",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "VaultGrace",
+         "Old": "",
+         "New": "0",
+         "Annotations": null
+        }
+       ],
+       "Objects": null
+      },
+      {
+       "Type": "Deleted",
+       "Name": "VolumeMount",
+       "Fields": [
+        {
+         "Type": "Deleted",
+         "Name": "Destination",
+         "Old": "/data",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "Deleted",
+         "Name": "PropagationMode",
+         "Old": "private",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "Deleted",
+         "Name": "ReadOnly",
+         "Old": "false",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "SELinuxLabel",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "Deleted",
+         "Name": "Volume",
+         "Old": "data",
+         "New": "",
+         "Annotations": null
+        }
+       ],
+       "Objects": null
+      }
+     ],
+     "Annotations": [
+      "forces create/destroy update"
+     ]
+    }
+   ],
+   "Updates": {
+    "create": 3
+   }
+  }
+ ]
+}

@@ -1,0 +1,954 @@
+{
+ "Type": "Added",
+ "ID": "fresh",
+ "Fields": [
+  {
+   "Type": "Added",
+   "Name": "AllAtOnce",
+   "Old": "",
+   "New": "false",
+   "Annotations": null
+  },
+  {
+   "Type": "Added",
+   "Name": "Dispatched",
+   "Old": "",
+   "New": "false",
+   "Annotations": null
+  },
+  {
+   "Type": "Added",
+   "Name": "Name",
+   "Old": "",
+   "New": "fresh",
+   "Annotations": null
+  },
+  {
+   "Type": "Added",
+   "Name": "Namespace",
+   "Old": "",
+   "New": "default",
+   "Annotations": null
+  },
+  {
+   "Type": "Added",
+   "Name": "NodePool",
+   "Old": "",
+   "New": "default",
+   "Annotations": null
+  },
+  {
+   "Type": "Added",
+   "Name": "Priority",
+   "Old": "",
+   "New": "50",
+   "Annotations": null
+  },
+  {
+   "Type": "Added",
+   "Name": "Region",
+   "Old": "",
+   "New": "global",
+   "Annotations": null
+  },
+  {
+   "Type": "Added",
+   "Name": "Stop",
+   "Old": "",
+   "New": "false",
+   "Annotations": null
+  },
+  {
+   "Type": "Added",
+   "Name": "Type",
+   "Old": "",
+   "New": "service",
+   "Annotations": null
+  }
+ ],
+ "Objects": [
+  {
+   "Type": "Added",
+   "Name": "Datacenters",
+   "Fields": [
+    {
+     "Type": "Added",
+     "Name": "Datacenters",
+     "Old": "",
+     "New": "*",
+     "Annotations": null
+    }
+   ],
+   "Objects": null
+  }
+ ],
+ "TaskGroups": [
+  {
+   "Type": "Added",
+   "Name": "web",
+   "Fields": [
+    {
+     "Type": "Added",
+     "Name": "Count",
+     "Old": "",
+     "New": "2",
+     "Annotations": [
+      "forces create"
+     ]
+    },
+    {
+     "Type": "Added",
+     "Name": "PreventRescheduleOnLost",
+     "Old": "",
+     "New": "false",
+     "Annotations": null
+    }
+   ],
+   "Objects": [
+    {
+     "Type": "Added",
+     "Name": "Constraint",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "LTarget",
+       "Old": "",
+       "New": "${attr.plugins.cni.version.bridge}",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Operand",
+       "Old": "",
+       "New": "semver",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "RTarget",
+       "Old": "",
+       "New": ">= 0.4.0",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "Constraint",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "LTarget",
+       "Old": "",
+       "New": "${attr.plugins.cni.version.firewall}",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Operand",
+       "Old": "",
+       "New": "semver",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "RTarget",
+       "Old": "",
+       "New": ">= 0.4.0",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "Constraint",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "LTarget",
+       "Old": "",
+       "New": "${attr.plugins.cni.version.host-local}",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Operand",
+       "Old": "",
+       "New": "semver",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "RTarget",
+       "Old": "",
+       "New": ">= 0.4.0",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "Constraint",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "LTarget",
+       "Old": "",
+       "New": "${attr.plugins.cni.version.loopback}",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Operand",
+       "Old": "",
+       "New": "semver",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "RTarget",
+       "Old": "",
+       "New": ">= 0.4.0",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "Constraint",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "LTarget",
+       "Old": "",
+       "New": "${attr.plugins.cni.version.portmap}",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Operand",
+       "Old": "",
+       "New": "semver",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "RTarget",
+       "Old": "",
+       "New": ">= 0.4.0",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "RestartPolicy",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "Attempts",
+       "Old": "",
+       "New": "2",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Delay",
+       "Old": "",
+       "New": "15000000000",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Interval",
+       "Old": "",
+       "New": "1800000000000",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Mode",
+       "Old": "",
+       "New": "fail",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "RenderTemplates",
+       "Old": "",
+       "New": "false",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "Migrate",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "HealthCheck",
+       "Old": "",
+       "New": "checks",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "HealthyDeadline",
+       "Old": "",
+       "New": "300000000000",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "MaxParallel",
+       "Old": "",
+       "New": "1",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "MinHealthyTime",
+       "Old": "",
+       "New": "10000000000",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "ReschedulePolicy",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "Attempts",
+       "Old": "",
+       "New": "0",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Delay",
+       "Old": "",
+       "New": "30000000000",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "DelayFunction",
+       "Old": "",
+       "New": "exponential",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Interval",
+       "Old": "",
+       "New": "0",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "MaxDelay",
+       "Old": "",
+       "New": "3600000000000",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Unlimited",
+       "Old": "",
+       "New": "true",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "EphemeralDisk",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "Migrate",
+       "Old": "",
+       "New": "false",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "SizeMB",
+       "Old": "",
+       "New": "300",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Sticky",
+       "Old": "",
+       "New": "false",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "Update",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "AutoPromote",
+       "Old": "",
+       "New": "false",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "AutoRevert",
+       "Old": "",
+       "New": "false",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Canary",
+       "Old": "",
+       "New": "0",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "HealthCheck",
+       "Old": "",
+       "New": "checks",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "HealthyDeadline",
+       "Old": "",
+       "New": "300000000000",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "MaxParallel",
+       "Old": "",
+       "New": "1",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "MinHealthyTime",
+       "Old": "",
+       "New": "10000000000",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "ProgressDeadline",
+       "Old": "",
+       "New": "600000000000",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "Network",
+     "Fields": [
+      {
+       "Type": "None",
+       "Name": "Hostname",
+       "Old": "",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Mode",
+       "Old": "",
+       "New": "bridge",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    },
+    {
+     "Type": "Added",
+     "Name": "Volume",
+     "Fields": [
+      {
+       "Type": "None",
+       "Name": "AccessMode",
+       "Old": "",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "None",
+       "Name": "AttachmentMode",
+       "Old": "",
+       "New": "",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Name",
+       "Old": "",
+       "New": "data",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "PerAlloc",
+       "Old": "",
+       "New": "false",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "ReadOnly",
+       "Old": "",
+       "New": "false",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Source",
+       "Old": "",
+       "New": "data",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Sticky",
+       "Old": "",
+       "New": "false",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Type",
+       "Old": "",
+       "New": "host",
+       "Annotations": null
+      }
+     ],
+     "Objects": null
+    }
+   ],
+   "Tasks": [
+    {
+     "Type": "Added",
+     "Name": "app",
+     "Fields": [
+      {
+       "Type": "Added",
+       "Name": "Driver",
+       "Old": "",
+       "New": "docker",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Env[PLAIN]",
+       "Old": "",
+       "New": "a",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Env[SECRET_TOKEN]",
+       "Old": "",
+       "New": "hunter2-old",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "KillTimeout",
+       "Old": "",
+       "New": "5000000000",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Leader",
+       "Old": "",
+       "New": "false",
+       "Annotations": null
+      },
+      {
+       "Type": "Added",
+       "Name": "ShutdownDelay",
+       "Old": "",
+       "New": "0",
+       "Annotations": null
+      }
+     ],
+     "Objects": [
+      {
+       "Type": "Added",
+       "Name": "Config",
+       "Fields": [
+        {
+         "Type": "Added",
+         "Name": "args[0]",
+         "Old": "",
+         "New": "-g",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "args[1]",
+         "Old": "",
+         "New": "daemon off;",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "command",
+         "Old": "",
+         "New": "nginx",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "image",
+         "Old": "",
+         "New": "nginx:1.26",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "privileged",
+         "Old": "",
+         "New": "false",
+         "Annotations": null
+        }
+       ],
+       "Objects": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Resources",
+       "Fields": [
+        {
+         "Type": "Added",
+         "Name": "CPU",
+         "Old": "",
+         "New": "100",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Cores",
+         "Old": "",
+         "New": "0",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "DiskMB",
+         "Old": "",
+         "New": "0",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "IOPS",
+         "Old": "",
+         "New": "0",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "MemoryMB",
+         "Old": "",
+         "New": "64",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "MemoryMaxMB",
+         "Old": "",
+         "New": "0",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "SecretsMB",
+         "Old": "",
+         "New": "0",
+         "Annotations": null
+        }
+       ],
+       "Objects": null
+      },
+      {
+       "Type": "Added",
+       "Name": "LogConfig",
+       "Fields": [
+        {
+         "Type": "Added",
+         "Name": "Disabled",
+         "Old": "",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "MaxFileSizeMB",
+         "Old": "",
+         "New": "10",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "MaxFiles",
+         "Old": "",
+         "New": "10",
+         "Annotations": null
+        }
+       ],
+       "Objects": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Template",
+       "Fields": [
+        {
+         "Type": "Added",
+         "Name": "ChangeMode",
+         "Old": "",
+         "New": "restart",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "ChangeSignal",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "DestPath",
+         "Old": "",
+         "New": "local/app.conf",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "EmbeddedTmpl",
+         "Old": "",
+         "New": "x={{ env \"PLAIN\" }}",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Envvars",
+         "Old": "",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "ErrMissingKey",
+         "Old": "",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "LeftDelim",
+         "Old": "",
+         "New": "{{",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Once",
+         "Old": "",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Perms",
+         "Old": "",
+         "New": "0644",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "RightDelim",
+         "Old": "",
+         "New": "}}",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "SourcePath",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Splay",
+         "Old": "",
+         "New": "5000000000",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "VaultGrace",
+         "Old": "",
+         "New": "0",
+         "Annotations": null
+        }
+       ],
+       "Objects": null
+      },
+      {
+       "Type": "Added",
+       "Name": "Identity",
+       "Fields": [
+        {
+         "Type": "None",
+         "Name": "ChangeMode",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "ChangeSignal",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Env",
+         "Old": "",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "File",
+         "Old": "",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "Filepath",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Name",
+         "Old": "",
+         "New": "default",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "ServiceName",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "TTL",
+         "Old": "",
+         "New": "0",
+         "Annotations": null
+        }
+       ],
+       "Objects": [
+        {
+         "Type": "Added",
+         "Name": "Audience",
+         "Fields": [
+          {
+           "Type": "Added",
+           "Name": "Audience",
+           "Old": "",
+           "New": "nomadproject.io",
+           "Annotations": null
+          }
+         ],
+         "Objects": null
+        }
+       ]
+      },
+      {
+       "Type": "Added",
+       "Name": "VolumeMount",
+       "Fields": [
+        {
+         "Type": "Added",
+         "Name": "Destination",
+         "Old": "",
+         "New": "/data",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "PropagationMode",
+         "Old": "",
+         "New": "private",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "ReadOnly",
+         "Old": "",
+         "New": "false",
+         "Annotations": null
+        },
+        {
+         "Type": "None",
+         "Name": "SELinuxLabel",
+         "Old": "",
+         "New": "",
+         "Annotations": null
+        },
+        {
+         "Type": "Added",
+         "Name": "Volume",
+         "Old": "",
+         "New": "data",
+         "Annotations": null
+        }
+       ],
+       "Objects": null
+      }
+     ],
+     "Annotations": [
+      "forces create"
+     ]
+    }
+   ],
+   "Updates": {
+    "create": 2
+   }
+  }
+ ]
+}

@@ -127,8 +127,15 @@ func (c *Checker) verdict(a assessment) checkResponse {
 		return deny(a.deny, writeEffects(risks))
 	}
 
+	// A call that submits a job says what it changes, at either tier.
+	say := func(reason string) string {
+		if a.changes == "" {
+			return reason
+		}
+		return reason + " " + a.changes
+	}
 	high := func(reason string) checkResponse {
-		return ask(tierHigh, reason, a.resource, writeEffects(append(risks, riskInfrastructure)))
+		return ask(tierHigh, say(reason), a.resource, writeEffects(append(risks, riskInfrastructure)))
 	}
 
 	switch {
@@ -166,7 +173,7 @@ func (c *Checker) verdict(a assessment) checkResponse {
 		}
 	}
 
-	return ask(tierFor(risks), fmt.Sprintf("%s in namespace %q.", a.action, a.namespace), a.resource,
+	return ask(tierFor(risks), say(fmt.Sprintf("%s in namespace %q.", a.action, a.namespace)), a.resource,
 		writeEffects(risks))
 }
 

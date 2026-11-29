@@ -54,7 +54,18 @@ type assessment struct {
 	job      *api.Job
 	jobErr   error
 	unstable string
+
+	// changes summarises what the call changes in the job, from Nomad's plan
+	// diff, for the prompt. It never holds a secret value.
+	changes string
 }
+
+// The actions of the calls that submit a job, by what Nomad's plan says.
+const (
+	actionCreate    = "Create job %q"
+	actionReplace   = "Replace job %q"
+	actionUnchanged = "Resubmit job %q with no change"
+)
 
 // assessor reads one tool's input and the cluster's state.
 type assessor func(ctx context.Context, c *Checker, in input) assessment
@@ -121,7 +132,9 @@ var assessors = map[string]assessor{
 		case len(changes) == 0:
 			a.deny = "The tool would refuse this call: it changes nothing in the job."
 		default:
+			// The tool's own list of edits stays the action if Nomad cannot plan.
 			a.action = fmt.Sprintf("Change job %q (%s)", in.req.GetString("job_id", ""), strings.Join(changes, "; "))
+			c.describePlan(ctx, &a, in, a.job, actionCreate, actionReplace, actionUnchanged)
 		}
 		return a
 	},
@@ -152,6 +165,7 @@ var assessors = map[string]assessor{
 		id := deref(job.ID)
 		a.action = fmt.Sprintf("Submit job %q", id)
 		a.resource = resource(a.namespace, "job", id)
+		c.describePlan(ctx, &a, in, job, actionCreate, actionReplace, actionUnchanged)
 		return a
 	},
 	"stop_job": func(_ context.Context, c *Checker, in input) assessment {
@@ -175,12 +189,27 @@ var assessors = map[string]assessor{
 			return a
 		}
 		version := uint64(v)
-		return c.storedJob(ctx, in, fmt.Sprintf("Revert job %%q to version %d", v), &version)
+		a := c.storedJob(ctx, in, fmt.Sprintf("Revert job %%q to version %d", v), &version)
+		if a.deny == "" && a.jobErr == nil {
+			// Nomad plans the old version against the job it would replace.
+			c.describePlan(ctx, &a, in, a.job,
+				fmt.Sprintf("Create job %%q again from its version %d", v),
+				fmt.Sprintf("Replace job %%q with its version %d", v),
+				fmt.Sprintf("Resubmit job %%q as its version %d with no change", v))
+		}
+		return a
 	},
 	// A dispatch's metadata can fill in an image set from a variable, so the
-	// job's images are checked.
+	// job's images are checked. A dispatch creates a child job and replaces
+	// nothing, so the prompt says what the child runs instead of a diff.
 	"dispatch_parameterized_job": func(ctx context.Context, c *Checker, in input) assessment {
-		return c.storedJob(ctx, in, "Dispatch an instance of job %q", nil)
+		a := c.storedJob(ctx, in, "Dispatch an instance of job %q", nil)
+		if a.deny == "" && a.jobErr == nil {
+			a.action = fmt.Sprintf("Dispatch a new instance of job %q, which creates a child job and replaces nothing",
+				in.req.GetString("job_id", ""))
+			a.changes = describeDispatch(a.job, dispatchMetaKeys(in), len(in.req.GetString("payload", "")))
+		}
+		return a
 	},
 	"force_periodic_job": func(_ context.Context, c *Checker, in input) assessment {
 		return c.namespacedJob(in, "Run periodic job %q now")
@@ -294,6 +323,19 @@ func (c *Checker) storedJob(ctx context.Context, in input, action string, versio
 		a.job, a.jobErr = currentJob(c.nomad, id, q)
 	}
 	return a
+}
+
+// dispatchMetaKeys names the metadata keys a dispatch sets, as the tool reads
+// them: string values only.
+func dispatchMetaKeys(in input) []string {
+	raw, _ := in.req.GetArguments()["meta"].(map[string]any)
+	var keys []string
+	for k, v := range raw {
+		if _, ok := v.(string); ok {
+			keys = append(keys, k)
+		}
+	}
+	return keys
 }
 
 // HCL2 functions whose result changes from one call to the next. The check and

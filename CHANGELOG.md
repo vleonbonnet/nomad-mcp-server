@@ -18,6 +18,7 @@ breaking change to any of them means a new major version.
 - `NOMAD_MCP_WRITE_TOKEN`: mutating tools use it, and reads keep `NOMAD_TOKEN`.
 - `NOMAD_MCP_HTTP_TOKEN_FILE`: a bearer token for the MCP endpoint.
 - `deploy/adun/`: the two ACL policies. The write policy covers `default` and `adun`.
+- The check's reason for `run_job`, `edit_job`, `revert_job_version` and `dispatch_parameterized_job` says whether the call creates or replaces the job, and summarises what changes from Nomad's plan diff: images, commands and arguments, environment variable names, templates, volumes, drivers, network modes, privileges and counts. It never shows a secret value, and it is bounded to 1,200 characters. See "What a prompt shows" in `docs/ADUN.md`.
 
 ### Changed
 

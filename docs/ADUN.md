@@ -48,6 +48,30 @@ The other job tools change how much of a job runs, not what it runs. A stop, a s
 
 The check reads every task's `image`, in any driver, and each Connect sidecar task's. A key spelled in another case, such as `Image`, counts too. A task with no image, such as a `raw_exec` task, has nothing to check.
 
+### What a prompt shows
+
+Val approves an ordinary prompt from its reason alone, so the reason of each job submission says what the call does to the job. The check asks Nomad for a plan with a diff, with the read token, in the call's namespace, and summarises Nomad's own diff:
+
+| Tool | What the plan compares | Action in the reason |
+|------|------------------------|----------------------|
+| `run_job` | The parsed specification against the job Nomad holds | `Create job "x"`, `Replace job "x"`, or `Resubmit job "x" with no change` |
+| `edit_job` | The current job with the call's edits applied | `Replace job "x"` |
+| `revert_job_version` | The version it would restore against the current job | `Replace job "x" with its version N` |
+
+The summary follows the action, at both tiers. For a new job it says what the job runs, after `It runs:`. For a replaced job it lists only what changes, after `Changes:`, group by group and task by task:
+
+- the count, the network mode and the volumes of each group;
+- the driver, the image, the command, the entrypoint, the arguments, `privileged`, `cap_add`, Docker's `network_mode` and Docker's bind `volumes` of each task, with their old and new values;
+- the templates added, removed or changed, by destination;
+- the volume mounts added, removed or changed;
+- the names of the environment variables added, removed, or whose value changes.
+
+Every other setting that changes is named after `Other changed settings:`, without its value. A prompt never shows an environment value, a template's content, a metadata value or a payload, because they can hold secrets. Each value is cut at 120 characters, and the whole summary at 1,200, which ends with "(and more)" when it is cut.
+
+A dispatch creates a child job and replaces nothing, so it has no diff. Its reason says `Dispatch a new instance of job "x", which creates a child job and replaces nothing`, then what the child runs, the names of the metadata keys the call sets, and the size of its payload.
+
+When Nomad cannot plan the job, the reason keeps the tool's own wording, such as `Submit job "x"`, and says that the check cannot show what changes, with Nomad's error. The tier does not depend on the plan.
+
 ### Known image repositories
 
 `NOMAD_MCP_KNOWN_IMAGES_FILE` names the list of known repositories. The check reads it once, at start, and refuses to start without it. Each line is one of these:
@@ -173,4 +197,4 @@ go test ./...
 make test-e2e
 ```
 
-`go test ./pkg/images/` covers the reduction of image references, the list format and the generator script. `go test ./pkg/permission/` covers the classification of every write tool, the transport rules and the schemas. Set `ADUN_PROTOCOL_SCHEMA_DIR` to an Adun checkout's `packages/protocol/schema` to also compare the schema copies. `make test-e2e` needs a `nomad` binary. It starts a throwaway `nomad agent -dev` with ACLs on loopback, creates namespace `adun`, applies the policies in `deploy/adun`, and runs the server against it. Unset `NOMAD_ADDR` and `NOMAD_TOKEN` first; the tests also remove every `NOMAD_` variable from the processes they start. After the schemas change in Adun, run `scripts/sync-adun-schemas.sh`.
+`go test ./pkg/images/` covers the reduction of image references, the list format and the generator script. `go test ./pkg/permission/` covers the classification of every write tool, the transport rules, the schemas, and the summaries of Nomad 2.1.1's plan diffs saved in `pkg/permission/testdata/`. `e2e/adun_diff_test.go` checks the reasons of job submissions, edits, reverts and dispatches against the dev agent's own plans. Set `ADUN_PROTOCOL_SCHEMA_DIR` to an Adun checkout's `packages/protocol/schema` to also compare the schema copies. `make test-e2e` needs a `nomad` binary. It starts a throwaway `nomad agent -dev` with ACLs on loopback, creates namespace `adun`, applies the policies in `deploy/adun`, and runs the server against it. Unset `NOMAD_ADDR` and `NOMAD_TOKEN` first; the tests also remove every `NOMAD_` variable from the processes they start. After the schemas change in Adun, run `scripts/sync-adun-schemas.sh`.
