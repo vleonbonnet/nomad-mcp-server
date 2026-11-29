@@ -156,7 +156,7 @@ func editJob(ctx context.Context, req mcp.CallToolRequest, p *client.Provider) (
 			jobID, namespace)
 	}
 
-	changes, errMsg := applyEdits(job, req)
+	changes, errMsg := ApplyEdits(job, req)
 	if errMsg != "" {
 		return utils.ErrorResult(errMsg)
 	}
@@ -173,10 +173,6 @@ func editJob(ctx context.Context, req mcp.CallToolRequest, p *client.Provider) (
 	// before agreeing to a change.
 	if req.GetBool("dry_run", false) {
 		return planEdit(ctx, req, p, nomad, job, namespace, changes)
-	}
-
-	if msg := workspaceRefusal(p, namespace, job); msg != "" {
-		return utils.ErrorResult(msg)
 	}
 
 	resp, _, err := nomad.Jobs().Register(job, writeOpts(ctx, req, p, namespace))
@@ -314,9 +310,10 @@ func summariseDiff(diff *api.JobDiff) []string {
 	return out
 }
 
-// applyEdits mutates job in place and returns a human-readable list of what it
-// changed. An empty list means the request was a no-op.
-func applyEdits(job *api.Job, req mcp.CallToolRequest) ([]string, string) {
+// ApplyEdits mutates job in place and returns a human-readable list of what it
+// changed. An empty list means the request was a no-op. Adun's permission check
+// calls it too, so it judges the job edit_job would submit.
+func ApplyEdits(job *api.Job, req mcp.CallToolRequest) ([]string, string) {
 	args := req.GetArguments()
 	var changes []string
 

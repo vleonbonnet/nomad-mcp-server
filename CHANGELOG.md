@@ -13,18 +13,23 @@ breaking change to any of them means a new major version.
 ### Added
 
 - `POST /permission`, Adun's permission check, on its own loopback port. It answers from the cluster's state and follows the JSON Schemas in `pkg/permission/schema/`. See `docs/ADUN.md`.
-- Rule 2 for the workspace namespace (`NOMAD_MCP_WORKSPACE_NAMESPACE`, default `agent`): Docker only, with no privileged mode, host volumes or host network. The job tools and the deployment tools refuse a job that breaks it.
+- Rule 11's tiers in the check. A write in `NOMAD_MCP_ORDINARY_NAMESPACES` (default `default`) asks at the ordinary tier. A write in `NOMAD_MCP_CONTROL_NAMESPACE` (default `adun`) or any other namespace, a cluster write, and a job image from an unknown repository ask at the high tier. No write is allowed unasked.
+- `NOMAD_MCP_KNOWN_IMAGES_FILE`, the known image repositories, required with the check, and `scripts/known-images.sh`, which writes it from `nomad.org`.
 - `NOMAD_MCP_WRITE_TOKEN`: mutating tools use it, and reads keep `NOMAD_TOKEN`.
 - `NOMAD_MCP_HTTP_TOKEN_FILE`: a bearer token for the MCP endpoint.
-- `deploy/adun/`: the `agent` namespace and the two ACL policies.
+- `deploy/adun/`: the two ACL policies. The write policy covers `default` and `adun`.
 
 ### Changed
 
 - `mark3labs/mcp-go` 1.6.0, which serves MCP protocol `2026-07-28`.
 - HCL is parsed in the call's namespace. A token without `parse-job` in the default namespace could not parse before.
 - A job specification that names another namespace than the call is refused.
+- `edit_job`'s edit logic is exported as `jobs.ApplyEdits`, so that the check judges the job the tool would submit.
 - `read_allocation_file` refuses paths in a task's `secrets/` or `private/` directory unless `NOMAD_MCP_ALLOW_VARIABLE_READS` is on.
-- A write to an allocation or a deployment in another namespace than the call names is refused when either namespace is the workspace namespace.
+
+### Removed
+
+- The `agent` namespace of the fork's first commit: `NOMAD_MCP_WORKSPACE_NAMESPACE`, the rule 2 job inspection in `pkg/workspace`, the tools' refusals of jobs and of allocations and deployments in another namespace than the call names, and `deploy/adun/agent-namespace.hcl`. Rule 11 replaced them on 2026-11-20. The server ignores `NOMAD_MCP_WORKSPACE_NAMESPACE` if it is still set.
 
 ## [1.4.0] — 2026-09-02
 

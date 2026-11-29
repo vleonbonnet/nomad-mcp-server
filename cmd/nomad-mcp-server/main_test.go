@@ -38,7 +38,8 @@ func testConfig(nomadURL string) *config.Config {
 		NomadToken:         readToken,
 		WriteToken:         writeToken,
 		NomadNamespace:     config.DefaultNomadNamespace,
-		WorkspaceNamespace: config.DefaultWorkspaceNamespace,
+		OrdinaryNamespaces: []string{config.DefaultOrdinaryNamespaces},
+		ControlNamespace:   config.DefaultControlNamespace,
 		MaxLogBytes:        config.DefaultMaxLogBytes,
 		AllowDestructive:   true,
 		Enterprise:         "false",
@@ -227,12 +228,24 @@ func TestStartPermissionServesTheCheck(t *testing.T) {
 	token := "permission-token-dddddddddddddddddddddd"
 	require.NoError(t, writeFile(tokenFile, token+"\n"))
 	cfg.PermissionTokenFile = tokenFile
+	knownFile := t.TempDir() + "/known-images"
+	require.NoError(t, writeFile(knownFile, "docker-registry.aiur.leon.click/*\ndocker.io/library/mongo\n"))
+	cfg.KnownImagesFile = knownFile
 
 	_, rt, err := buildServer(cfg, quietLogger())
 	require.NoError(t, err)
 	stop, err := startPermission(cfg, rt, quietLogger())
 	require.NoError(t, err)
 	stop()
+
+	cfg.KnownImagesFile = t.TempDir() + "/missing"
+	_, err = startPermission(cfg, rt, quietLogger())
+	require.ErrorContains(t, err, config.EnvKnownImagesFile)
+
+	require.NoError(t, writeFile(knownFile, "docker.io/*\n"))
+	cfg.KnownImagesFile = knownFile
+	_, err = startPermission(cfg, rt, quietLogger())
+	require.ErrorContains(t, err, "Docker Hub", "a malformed list stops the server")
 
 	cfg.PermissionTokenFile = t.TempDir() + "/missing"
 	_, err = startPermission(cfg, rt, quietLogger())

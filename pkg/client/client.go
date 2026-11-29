@@ -249,14 +249,6 @@ func (p *Provider) NewReadClient(timeout time.Duration) (*api.Client, error) {
 	return client, nil
 }
 
-// WorkspaceNamespace returns Adun's own namespace, or "" when rule 2 is off.
-func (p *Provider) WorkspaceNamespace() string { return p.cfg.WorkspaceNamespace }
-
-// InWorkspace reports whether a namespace is Adun's own.
-func (p *Provider) InWorkspace(namespace string) bool {
-	return p.cfg.WorkspaceNamespace != "" && namespace == p.cfg.WorkspaceNamespace
-}
-
 // ResolveNamespace determines which namespace a tool call should target and
 // enforces the allowlist.
 //

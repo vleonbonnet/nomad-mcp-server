@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/hashicorp/nomad/api"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/suyash1603/nomad-mcp-server/pkg/tools/allocs"
 	"github.com/suyash1603/nomad-mcp-server/pkg/tools/jobs"
-	"github.com/suyash1603/nomad-mcp-server/pkg/workspace"
 )
 
 // assessment is what the check learned about one call, before it becomes an
@@ -23,7 +23,7 @@ type assessment struct {
 	access string
 
 	// deny ends the check: the server would refuse the call anyway, or the
-	// call would break a rule of Adun's.
+	// call would read secrets or reach access control.
 	deny string
 
 	// action names the change for Val, such as "Stop job web".
@@ -40,18 +40,20 @@ type assessment struct {
 	// cluster marks a write to the cluster itself: nodes, servers, namespaces,
 	// node pools, quotas and policies.
 	cluster bool
-	// host marks a write to the server's own host, which is neither Adun's
-	// workspace nor the cluster.
+	// host marks a write to the server's own host, which is neither a
+	// namespace nor the cluster.
 	host bool
 
 	deletes bool
 	revokes bool
 
-	// inspect asks for rule 2 to be applied to job. jobErr says why the job
-	// could not be read, when it could not.
-	inspect bool
-	job     *api.Job
-	jobErr  error
+	// inspect asks for the images of job to be checked (rule 11). jobErr
+	// says why the job could not be read, when it could not. unstable names
+	// the HCL functions that make two parses of one specification differ.
+	inspect  bool
+	job      *api.Job
+	jobErr   error
+	unstable string
 }
 
 // assessor reads one tool's input and the cluster's state.
@@ -101,12 +103,27 @@ var assessors = map[string]assessor{
 			"bundle on the Nomad MCP server's host", resource: "nomad:host/hcdiag"}
 	},
 
-	// edit_job with dry_run plans the change and submits nothing.
+	// edit_job with dry_run plans the change and submits nothing. Otherwise
+	// the check applies the edits to the current job, as the tool does, and
+	// judges the job that would be submitted.
 	"edit_job": func(ctx context.Context, c *Checker, in input) assessment {
 		if in.req.GetBool("dry_run", false) {
 			return assessment{access: accessRead}
 		}
-		return c.storedJob(ctx, in, "Change job %q", nil)
+		a := c.storedJob(ctx, in, "Change job %q", nil)
+		if a.deny != "" || a.jobErr != nil || !a.known {
+			return a
+		}
+		changes, msg := jobs.ApplyEdits(a.job, in.req)
+		switch {
+		case msg != "":
+			a.deny = "The tool would refuse this call: " + msg
+		case len(changes) == 0:
+			a.deny = "The tool would refuse this call: it changes nothing in the job."
+		default:
+			a.action = fmt.Sprintf("Change job %q (%s)", in.req.GetString("job_id", ""), strings.Join(changes, "; "))
+		}
+		return a
 	},
 
 	"run_job": func(ctx context.Context, c *Checker, in input) assessment {
@@ -120,6 +137,7 @@ var assessors = map[string]assessor{
 			return a
 		}
 		a.inspect = true
+		a.unstable = unstableFunctions(spec)
 		job, err := c.parse(ctx, spec, a.namespace)
 		var mismatch *jobs.ErrNamespaceMismatch
 		switch {
@@ -137,17 +155,17 @@ var assessors = map[string]assessor{
 		return a
 	},
 	"stop_job": func(_ context.Context, c *Checker, in input) assessment {
-		a := c.namespaced(in, "Stop job %q", "job")
-		if in.req.GetBool("purge", false) {
+		a := c.namespacedJob(in, "Stop job %q")
+		if a.deny == "" && in.req.GetBool("purge", false) {
 			a.deletes = true
-			a.action = fmt.Sprintf("Stop and purge job %q, deleting its history", in.req.GetString("job_id", ""))
+			a.action = fmt.Sprintf("Stop job %q and purge its history", in.req.GetString("job_id", ""))
 		}
 		return a
 	},
-	"scale_task_group": func(ctx context.Context, c *Checker, in input) assessment {
+	"scale_task_group": func(_ context.Context, c *Checker, in input) assessment {
 		action := fmt.Sprintf("Scale group %q of job %%q to %d", in.req.GetString("task_group", ""),
 			in.req.GetInt("count", -1))
-		return c.storedJob(ctx, in, action, nil)
+		return c.namespacedJob(in, action)
 	},
 	"revert_job_version": func(ctx context.Context, c *Checker, in input) assessment {
 		v := in.req.GetInt("version", -1)
@@ -159,11 +177,13 @@ var assessors = map[string]assessor{
 		version := uint64(v)
 		return c.storedJob(ctx, in, fmt.Sprintf("Revert job %%q to version %d", v), &version)
 	},
+	// A dispatch's metadata can fill in an image set from a variable, so the
+	// job's images are checked.
 	"dispatch_parameterized_job": func(ctx context.Context, c *Checker, in input) assessment {
 		return c.storedJob(ctx, in, "Dispatch an instance of job %q", nil)
 	},
-	"force_periodic_job": func(ctx context.Context, c *Checker, in input) assessment {
-		return c.storedJob(ctx, in, "Run periodic job %q now", nil)
+	"force_periodic_job": func(_ context.Context, c *Checker, in input) assessment {
+		return c.namespacedJob(in, "Run periodic job %q now")
 	},
 
 	"restart_allocation": allocWrite("Restart allocation %q"),
@@ -172,11 +192,11 @@ var assessors = map[string]assessor{
 		return allocWrite(fmt.Sprintf("Send signal %q to allocation %%q", in.req.GetString("signal", "")))(ctx, c, in)
 	},
 
-	"promote_deployment":          deploymentWrite("Promote deployment %q", true),
-	"fail_deployment":             deploymentWrite("Fail deployment %q", false),
-	"pause_deployment":            deploymentWrite("Pause or resume deployment %q", false),
-	"unblock_deployment":          deploymentWrite("Unblock deployment %q", true),
-	"set_deployment_alloc_health": deploymentWrite("Set allocation health in deployment %q", true),
+	"promote_deployment":          deploymentWrite("Promote deployment %q"),
+	"fail_deployment":             deploymentWrite("Fail deployment %q"),
+	"pause_deployment":            deploymentWrite("Pause or resume deployment %q"),
+	"unblock_deployment":          deploymentWrite("Unblock deployment %q"),
+	"set_deployment_alloc_health": deploymentWrite("Set allocation health in deployment %q"),
 
 	"write_variable": func(_ context.Context, c *Checker, in input) assessment {
 		a := c.namespaced(in, "Write variable %q", "variable")
@@ -248,26 +268,56 @@ func (c *Checker) namespaced(in input, action, kind string) assessment {
 	return a
 }
 
-// storedJob assesses a write that runs more of a job Nomad already holds. The
-// job, or the version named, is read and checked against rule 2.
-func (c *Checker) storedJob(ctx context.Context, in input, action string, version *uint64) assessment {
+// namespacedJob starts the assessment of a write to a job by its ID.
+func (c *Checker) namespacedJob(in input, action string) assessment {
 	a := c.namespaced(in, action, "job")
+	if a.deny == "" && in.req.GetString("job_id", "") == "" {
+		a.deny = "The 'job_id' argument is required."
+	}
+	return a
+}
+
+// storedJob assesses a write that submits a job Nomad already holds, or lets
+// it choose its image: an edit, a revert or a dispatch. The job, or the version
+// named, is read so that its images can be checked.
+func (c *Checker) storedJob(ctx context.Context, in input, action string, version *uint64) assessment {
+	a := c.namespacedJob(in, action)
 	if a.deny != "" {
 		return a
 	}
 	id := in.req.GetString("job_id", "")
-	if id == "" {
-		a.deny = "The 'job_id' argument is required."
-		return a
-	}
 	a.inspect = true
 	q := c.query(ctx, a.namespace, in)
 	if version != nil {
-		a.job, a.jobErr = workspace.JobVersion(c.nomad, id, *version, q)
+		a.job, a.jobErr = jobVersion(c.nomad, id, *version, q)
 	} else {
-		a.job, a.jobErr = workspace.CurrentJob(c.nomad, id, q)
+		a.job, a.jobErr = currentJob(c.nomad, id, q)
 	}
 	return a
+}
+
+// HCL2 functions whose result changes from one call to the next. The check and
+// the tool parse a specification separately, and Val's approval comes between
+// the two, so such a function can give the tool another image than the one
+// the check saw.
+var unstableCall = regexp.MustCompile(`\b(timestamp|uuidv4|bcrypt)\s*\(`)
+
+// unstableFunctions names the unstable functions an HCL specification calls,
+// or returns "" for none. A JSON specification is parsed locally, the same way
+// each time.
+func unstableFunctions(spec string) string {
+	if strings.HasPrefix(strings.TrimSpace(spec), "{") {
+		return ""
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, m := range unstableCall.FindAllStringSubmatch(spec, -1) {
+		if !seen[m[1]] {
+			seen[m[1]] = true
+			names = append(names, m[1]+"()")
+		}
+	}
+	return strings.Join(names, " and ")
 }
 
 func allocWrite(action string) assessor {
@@ -283,10 +333,8 @@ func allocWrite(action string) assessor {
 			a.why = "the allocation could not be read to learn its namespace"
 			return a
 		}
-		if msg := mismatch(c, "allocation", a.namespace, alloc.Namespace); msg != "" {
-			a.deny = msg
-			return a
-		}
+		// The tool acts on this allocation whatever namespace the call names,
+		// so its own namespace decides the tier.
 		a.namespace = alloc.Namespace
 		a.action = fmt.Sprintf(action, id) + fmt.Sprintf(" of job %q", alloc.JobID)
 		a.resource = resource(alloc.Namespace, "alloc", id)
@@ -294,7 +342,7 @@ func allocWrite(action string) assessor {
 	}
 }
 
-func deploymentWrite(action string, advance bool) assessor {
+func deploymentWrite(action string) assessor {
 	return func(ctx context.Context, c *Checker, in input) assessment {
 		a := c.namespaced(in, action, "deployment")
 		if a.deny != "" {
@@ -308,17 +356,9 @@ func deploymentWrite(action string, advance bool) assessor {
 			a.why = "the deployment could not be read to learn its namespace"
 			return a
 		}
-		if msg := mismatch(c, "deployment", a.namespace, d.Namespace); msg != "" {
-			a.deny = msg
-			return a
-		}
 		a.namespace = d.Namespace
 		a.action = fmt.Sprintf(action, id) + fmt.Sprintf(" of job %q", d.JobID)
 		a.resource = resource(d.Namespace, "deployment", id)
-		if advance {
-			a.inspect = true
-			a.job, a.jobErr = workspace.JobVersion(c.nomad, d.JobID, d.JobVersion, q)
-		}
 		return a
 	}
 }
@@ -347,16 +387,6 @@ func aclTool(write, revokes bool) assessor {
 		}
 		return a
 	}
-}
-
-// mismatch refuses an object in another namespace than the call names, when
-// either is Adun's namespace. The tool refuses it the same way.
-func mismatch(c *Checker, kind, requested, actual string) string {
-	if requested == actual || (!c.p.InWorkspace(requested) && !c.p.InWorkspace(actual)) {
-		return ""
-	}
-	return fmt.Sprintf("The tool would refuse this call: this %s is in namespace %q, not %q.",
-		kind, actual, requested)
 }
 
 // query builds the read options for one lookup, bounded by the check's budget.

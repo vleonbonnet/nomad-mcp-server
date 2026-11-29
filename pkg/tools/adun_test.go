@@ -15,58 +15,50 @@ import (
 	"github.com/suyash1603/nomad-mcp-server/pkg/config"
 )
 
-// These tests cover rule 2 where it is enforced: in the tool handlers, on the
-// job they are about to submit or run more of. Adun's permission check reports
-// the same findings earlier; see pkg/permission.
+// Under rule 11 of Adun's design, the tools enforce no rule of their own on the
+// jobs Adun changes: Adun's permission check reports the tier, and Val approves
+// each change before the tool runs. These tests pin what the tools still refuse,
+// and that they no longer refuse what Val's own jobs do.
 
-func adunHarness(t *testing.T, mutate ...func(*config.Config)) *harness {
+func adunHarness(t *testing.T) *harness {
 	t.Helper()
-	h := newHarness(t, append([]func(*config.Config){func(c *config.Config) {
+	h := newHarness(t, func(c *config.Config) {
 		c.ReadOnly = false
 		c.AllowDestructive = true
-		c.WorkspaceNamespace = config.DefaultWorkspaceNamespace
-	}}, mutate...)...)
+	})
 
-	ok := agentJob("tidy", nil)
-	bad := agentJob("rogue", map[string]any{"privileged": true})
-	for _, j := range []*api.Job{ok, bad} {
-		h.nomad.JSON("/v1/job/"+*j.ID, j)
-	}
-	old := agentJob("tidy", map[string]any{"privileged": true})
-	old.Version = ptrTo(uint64(1))
-	h.nomad.JSON("/v1/job/tidy/versions", &api.JobVersionsResponse{Versions: []*api.Job{ok, old}})
-	h.nomad.JSON("/v1/job/rogue/versions", &api.JobVersionsResponse{Versions: []*api.Job{bad}})
+	web := valJob("web", map[string]any{"privileged": true})
+	h.nomad.JSON("/v1/job/web", web)
+	h.nomad.JSON("/v1/job/web/versions", &api.JobVersionsResponse{Versions: []*api.Job{web}})
 
 	accepted := func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"EvalID": nomadtest.EvalID, "JobModifyIndex": 7})
 	}
-	for _, route := range []string{"/v1/jobs", "/v1/job/tidy/scale", "/v1/job/rogue/scale",
-		"/v1/job/tidy/revert", "/v1/job/tidy/dispatch", "/v1/job/rogue/dispatch",
-		"/v1/job/rogue/periodic/force", "/v1/job/tidy/periodic/force", "/v1/job/rogue",
-		"/v1/job/web/scale"} {
+	for _, route := range []string{"/v1/jobs", "/v1/job/web/scale", "/v1/job/web/revert",
+		"/v1/job/web/dispatch", "/v1/job/web/periodic/force", "/v1/job/web"} {
 		h.nomad.Handle("PUT "+route, accepted)
 		h.nomad.Handle("POST "+route, accepted)
 	}
 
-	agentAlloc := &api.Allocation{ID: "aaaaaaaa-0000-0000-0000-000000000001", Namespace: "agent", JobID: "tidy", ClientStatus: "running"}
-	h.nomad.JSON("/v1/allocation/"+agentAlloc.ID, agentAlloc)
-	h.nomad.JSON("/v1/deployment/dddddddd-0000-0000-0000-000000000001",
-		&api.Deployment{ID: "dddddddd-0000-0000-0000-000000000001", Namespace: "agent", JobID: "rogue", JobVersion: 3})
+	alloc := &api.Allocation{ID: "aaaaaaaa-0000-0000-0000-000000000001", Namespace: "adun", JobID: "adun-host", ClientStatus: "running"}
+	h.nomad.JSON("/v1/allocation/"+alloc.ID, alloc)
 	return h
 }
 
-func agentJob(id string, config map[string]any) *api.Job {
-	cfg := map[string]any{"image": "busybox:1.36"}
+// valJob is a job like Val's own: Docker with host options, which the removed
+// agent namespace refused.
+func valJob(id string, config map[string]any) *api.Job {
+	cfg := map[string]any{"image": "busybox:1.36", "network_mode": "host", "volumes": []any{"/srv/data:/data"}}
 	for k, v := range config {
 		cfg[k] = v
 	}
-	ns := "agent"
+	ns := "default"
 	return &api.Job{
 		ID: &id, Name: &id, Namespace: &ns, Version: ptrTo(uint64(3)),
 		TaskGroups: []*api.TaskGroup{{
-			Name:     ptrTo("g"),
-			Networks: []*api.NetworkResource{{Mode: "bridge"}},
-			Tasks:    []*api.Task{{Name: "t", Driver: "docker", Config: cfg}},
+			Name:    ptrTo("g"),
+			Volumes: map[string]*api.VolumeRequest{"data": {Name: "data", Type: "host", Source: "data"}},
+			Tasks:   []*api.Task{{Name: "t", Driver: "docker", Config: cfg}},
 		}},
 	}
 }
@@ -87,91 +79,47 @@ func (h *harness) registered() bool {
 	return false
 }
 
-func TestRunJobEnforcesRule2InTheWorkspace(t *testing.T) {
+func TestRunJobSubmitsValsKindOfJob(t *testing.T) {
 	h := adunHarness(t)
-	msg := h.fails("run_job", map[string]any{"namespace": "agent",
-		"jobspec": specOf(t, agentJob("new", map[string]any{"privileged": true, "volumes": []any{"/:/host"}}))})
-	require.Contains(t, msg, "Adun's workspace")
-	require.Contains(t, msg, "config.privileged")
-	require.Contains(t, msg, "config.volumes")
-	require.False(t, h.registered(), "a refused job must never reach Nomad")
-}
-
-func TestRunJobSubmitsACleanJobToTheWorkspace(t *testing.T) {
-	h := adunHarness(t)
-	h.ok("run_job", map[string]any{"namespace": "agent", "jobspec": specOf(t, agentJob("new", nil))})
+	h.ok("run_job", map[string]any{"jobspec": specOf(t, valJob("new", nil))})
 	require.True(t, h.registered())
-	require.Equal(t, "agent", h.nomad.Last("/v1/jobs").Namespace())
-}
-
-func TestRunJobOutsideTheWorkspaceIsNotInspected(t *testing.T) {
-	h := adunHarness(t)
-	j := agentJob("traefik", map[string]any{"network_mode": "host"})
-	j.Namespace = ptrTo("default")
-	h.ok("run_job", map[string]any{"jobspec": specOf(t, j)})
-	require.True(t, h.registered())
+	require.Equal(t, "default", h.nomad.Last("/v1/jobs").Namespace())
 }
 
 func TestRunJobRefusesANamespaceMismatch(t *testing.T) {
 	h := adunHarness(t)
-	j := agentJob("new", nil)
+	j := valJob("new", nil)
+	j.Namespace = ptrTo("adun")
 	msg := h.fails("run_job", map[string]any{"jobspec": specOf(t, j)})
-	require.Contains(t, msg, `names namespace "agent"`)
+	require.Contains(t, msg, `names namespace "adun"`)
 	require.False(t, h.registered())
 
 	j.Namespace = ptrTo("default")
-	msg = h.fails("run_job", map[string]any{"namespace": "agent", "jobspec": specOf(t, j)})
+	msg = h.fails("run_job", map[string]any{"namespace": "adun", "jobspec": specOf(t, j)})
 	require.Contains(t, msg, `names namespace "default"`)
 	require.False(t, h.registered())
 }
 
-func TestStoredJobWritesEnforceRule2(t *testing.T) {
+func TestStoredJobWritesRun(t *testing.T) {
 	h := adunHarness(t)
-	cases := []struct {
-		tool string
-		args map[string]any
-	}{
-		{"scale_task_group", map[string]any{"job_id": "rogue", "task_group": "g", "count": 3}},
-		{"revert_job_version", map[string]any{"job_id": "tidy", "version": 1}},
-		{"dispatch_parameterized_job", map[string]any{"job_id": "rogue"}},
-		{"force_periodic_job", map[string]any{"job_id": "rogue"}},
-		{"edit_job", map[string]any{"job_id": "rogue", "image": "busybox:1.37"}},
-		{"scale_task_group", map[string]any{"job_id": "ghost", "task_group": "g", "count": 3}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.tool, func(t *testing.T) {
-			h.nomad.Reset()
-			tc.args["namespace"] = "agent"
-			msg := h.fails(tc.tool, tc.args)
-			require.Contains(t, msg, "Adun's workspace")
-			for _, r := range h.nomad.Requests() {
-				require.Equal(t, http.MethodGet, r.Method, "%s must not write after a refusal: %s %s", tc.tool, r.Method, r.Path)
-			}
-		})
-	}
-
-	h.ok("scale_task_group", map[string]any{"job_id": "tidy", "task_group": "g", "count": 3, "namespace": "agent"})
-	h.ok("revert_job_version", map[string]any{"job_id": "tidy", "version": 3, "namespace": "agent"})
+	h.ok("scale_task_group", map[string]any{"job_id": "web", "task_group": "g", "count": 3})
+	h.ok("revert_job_version", map[string]any{"job_id": "web", "version": 3})
+	h.ok("dispatch_parameterized_job", map[string]any{"job_id": "web"})
+	h.ok("force_periodic_job", map[string]any{"job_id": "web"})
+	h.ok("edit_job", map[string]any{"job_id": "web", "image": "busybox:1.37"})
 }
 
-func TestWorkspaceRuleCanBeTurnedOff(t *testing.T) {
-	h := adunHarness(t, func(c *config.Config) { c.WorkspaceNamespace = "" })
-	h.ok("run_job", map[string]any{"namespace": "agent",
-		"jobspec": specOf(t, agentJob("new", map[string]any{"privileged": true}))})
-}
-
-func TestAllocationWritesRefuseANamespaceMismatch(t *testing.T) {
+func TestAllocationWritesFollowTheAllocation(t *testing.T) {
 	h := adunHarness(t)
-	msg := h.fails("stop_allocation", map[string]any{"alloc_id": "aaaaaaaa-0000-0000-0000-000000000001"})
-	require.Contains(t, msg, "namespace agent, not default")
-}
-
-func TestDeploymentWritesEnforceRule2(t *testing.T) {
-	h := adunHarness(t)
-	msg := h.fails("promote_deployment", map[string]any{"deployment_id": "dddddddd-0000-0000-0000-000000000001", "namespace": "agent"})
-	require.Contains(t, msg, "config.privileged")
-	msg = h.fails("fail_deployment", map[string]any{"deployment_id": "dddddddd-0000-0000-0000-000000000001"})
-	require.Contains(t, msg, "namespace agent, not default")
+	h.nomad.Handle("POST /v1/allocation/aaaaaaaa-0000-0000-0000-000000000001/stop", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"EvalID": nomadtest.EvalID})
+	})
+	h.nomad.Handle("PUT /v1/allocation/aaaaaaaa-0000-0000-0000-000000000001/stop", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"EvalID": nomadtest.EvalID})
+	})
+	// The permission check judged this allocation by its own namespace, adun,
+	// whatever the call names, and the tool stops that same allocation.
+	h.ok("stop_allocation", map[string]any{"alloc_id": "aaaaaaaa-0000-0000-0000-000000000001"})
 }
 
 func TestSecretFilesAreNotRead(t *testing.T) {

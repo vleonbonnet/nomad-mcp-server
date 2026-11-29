@@ -26,10 +26,11 @@ import (
 )
 
 // These tests run Adun's setup end to end: a throwaway Nomad with ACLs on, the
-// namespace and the two policies from deploy/adun applied as written, the two
+// namespace adun, the two policies from deploy/adun applied as written, the two
 // tokens, and the built server answering both MCP and /permission. They prove
-// that the documented setup does what docs/ADUN.md says, and where Nomad's own
-// controls stop and this server's begin.
+// that the documented setup does what docs/ADUN.md says under rule 11: the
+// write token changes jobs in default and adun only, and the check asks at the
+// tier the rule sets.
 
 var (
 	aclOnce  sync.Once
@@ -130,9 +131,10 @@ func (c *aclCluster) bootstrap() error {
 
 	deploy := filepath.Join("..", "deploy", "adun")
 	steps := [][]string{
-		{"namespace", "apply", filepath.Join(deploy, "agent-namespace.hcl")},
+		{"namespace", "apply", "-description", "Adun's own controls", "adun"},
+		{"namespace", "apply", "-description", "Neither Val's jobs nor Adun's controls", "other"},
 		{"acl", "policy", "apply", "-description", "Adun read-all", "adun-read", filepath.Join(deploy, "adun-read.policy.hcl")},
-		{"acl", "policy", "apply", "-description", "Adun write, agent only", "adun-write", filepath.Join(deploy, "adun-write.policy.hcl")},
+		{"acl", "policy", "apply", "-description", "Adun write, default and adun", "adun-write", filepath.Join(deploy, "adun-write.policy.hcl")},
 	}
 	for _, args := range steps {
 		if out, err := c.nomad(args...); err != nil {
@@ -213,6 +215,10 @@ func (c *aclCluster) parse(t *testing.T, hcl string) map[string]any {
 }
 
 func jobHCL(name, ns, groupExtra, configExtra string) string {
+	return imageJobHCL(name, ns, "busybox:1.36", groupExtra, configExtra)
+}
+
+func imageJobHCL(name, ns, image, groupExtra, configExtra string) string {
 	return fmt.Sprintf(`job %q {
   namespace = %q
   group "g" {
@@ -220,22 +226,23 @@ func jobHCL(name, ns, groupExtra, configExtra string) string {
     task "t" {
       driver = "docker"
       config {
-        image = "busybox:1.36"
+        image = %q
         %s
       }
     }
   }
 }
-`, name, ns, groupExtra, configExtra)
+`, name, ns, groupExtra, image, configExtra)
 }
 
-const bridge = `network {
-      mode = "bridge"
+const hostVolume = `volume "data" {
+      type   = "host"
+      source = "data"
     }`
 
-// TestAdunNamespaceControlsInNomad checks the namespace and policies alone,
-// with the write token straight against Nomad, no MCP server in between.
-func TestAdunNamespaceControlsInNomad(t *testing.T) {
+// TestAdunTokenControlsInNomad checks the policies alone, with the write token
+// straight against Nomad, no MCP server in between.
+func TestAdunTokenControlsInNomad(t *testing.T) {
 	c := adunCluster(t)
 	register := func(hcl string) (int, string) {
 		job := c.parse(t, hcl)
@@ -243,64 +250,99 @@ func TestAdunNamespaceControlsInNomad(t *testing.T) {
 		return status, string(body)
 	}
 
-	if status, body := register(jobHCL("ok", "agent", bridge, "")); status != http.StatusOK {
-		t.Fatalf("a Docker job on a bridge network must register in agent: %d %s", status, body)
-	}
-	rawExec := strings.Replace(jobHCL("raw", "agent", bridge, ""), `driver = "docker"`, `driver = "raw_exec"`, 1)
+	// Val's own kind of job: rule 11 lets Adun submit it after an approval,
+	// so the token must accept what the removed agent namespace refused.
+	rawExec := strings.Replace(jobHCL("raw", "default", "", ""), `driver = "docker"`, `driver = "raw_exec"`, 1)
 	rawExec = strings.Replace(rawExec, `image = "busybox:1.36"`, `command = "/bin/true"`, 1)
-	if status, body := register(rawExec); status == http.StatusOK || !strings.Contains(body, "raw_exec") {
-		t.Fatalf("the namespace must refuse raw_exec: %d %s", status, body)
-	}
-	if status, body := register(jobHCL("hostnet", "agent", `network {
+	for name, hcl := range map[string]string{
+		"a Docker job":   jobHCL("ok", "default", "", ""),
+		"a raw_exec job": rawExec,
+		"a host network and privileged": jobHCL("priv", "default", `network {
       mode = "host"
-    }`, "")); status == http.StatusOK || !strings.Contains(body, "host") {
-		t.Fatalf("the namespace must refuse a host network: %d %s", status, body)
+    }`, `privileged = true
+        volumes = ["/etc:/host-etc"]`),
+		"a host volume":    jobHCL("hostvol", "default", hostVolume, ""),
+		"a job in adun":    jobHCL("ctl", "adun", "", ""),
+		"a host vol, adun": jobHCL("ctlvol", "adun", hostVolume, ""),
+	} {
+		if status, body := register(hcl); status != http.StatusOK {
+			t.Fatalf("the write token must submit %s: %d %s", name, status, body)
+		}
 	}
-	if status, body := register(jobHCL("nomode", "agent", `network {
-      port "http" {}
-    }`, "")); status == http.StatusOK {
-		t.Fatalf("the namespace must refuse a network block without a mode: %d %s", status, body)
-	}
-	if status, body := register(jobHCL("hostvol", "agent", bridge+`
-    volume "data" {
-      type   = "host"
-      source = "data"
-    }`, "")); status != http.StatusForbidden {
-		t.Fatalf("the write policy must refuse host volumes: %d %s", status, body)
-	}
-	if status, body := register(jobHCL("elsewhere", "default", "", "")); status != http.StatusForbidden {
-		t.Fatalf("the write token must not write outside agent: %d %s", status, body)
+	if status, body := register(jobHCL("elsewhere", "other", "", "")); status != http.StatusForbidden {
+		t.Fatalf("the write token must not write outside default and adun: %d %s", status, body)
 	}
 
-	// What Nomad does not stop: Docker's own options. This is why the
-	// server inspects every job submitted to agent.
-	if status, body := register(jobHCL("priv", "agent", bridge, `privileged = true
-        network_mode = "host"
-        volumes = ["/etc:/host-etc"]`)); status != http.StatusOK {
-		t.Fatalf("Nomad itself accepts Docker host options in agent (expected on Nomad 2.1.1): %d %s", status, body)
+	for _, ns := range []string{"default", "adun"} {
+		if status, body := c.api(http.MethodPut, "/v1/var/adun/x?namespace="+ns, c.write,
+			map[string]any{"Namespace": ns, "Path": "adun/x", "Items": map[string]string{"k": "v"}}); status != http.StatusOK {
+			t.Fatalf("the write token must write variables in %s: %d %s", ns, status, body)
+		}
+		if status, _ := c.api(http.MethodGet, "/v1/var/adun/x?namespace="+ns, c.write, nil); status != http.StatusForbidden {
+			t.Fatalf("the write token must not read variable values in %s: %d", ns, status)
+		}
+		if status, _ := c.api(http.MethodGet, "/v1/var/adun/x?namespace="+ns, c.read, nil); status != http.StatusForbidden {
+			t.Fatalf("the read token must not read variable values in %s: %d", ns, status)
+		}
+		if status, body := c.api(http.MethodGet, "/v1/vars?namespace="+ns, c.read, nil); status != http.StatusOK {
+			t.Fatalf("the read token must list variables in %s: %d %s", ns, status, body)
+		}
 	}
 
-	// The read token reads, parses and plans everywhere, and lists but
-	// never reads variables.
-	if status, body := c.api(http.MethodPut, "/v1/var/adun/x?namespace=agent", c.write,
-		map[string]any{"Namespace": "agent", "Path": "adun/x", "Items": map[string]string{"k": "v"}}); status != http.StatusOK {
-		t.Fatalf("the write token must write variables in agent: %d %s", status, body)
+	// No ACL, node, namespace or scheduler write.
+	refused := []struct {
+		what, method, path string
+		body               any
+	}{
+		{"an ACL policy", http.MethodPost, "/v1/acl/policy/x", map[string]any{"Name": "x", "Rules": `namespace "*" { policy = "write" }`}},
+		{"an ACL token", http.MethodPost, "/v1/acl/token", map[string]any{"Name": "x", "Type": "management"}},
+		{"a namespace", http.MethodPost, "/v1/namespace/x", map[string]any{"Name": "x"}},
+		{"the scheduler", http.MethodPost, "/v1/operator/scheduler/configuration", map[string]any{"SchedulerAlgorithm": "spread"}},
 	}
-	if status, _ := c.api(http.MethodGet, "/v1/var/adun/x?namespace=agent", c.read, nil); status != http.StatusForbidden {
-		t.Fatalf("the read token must not read variable values: %d", status)
+	for _, r := range refused {
+		if status, body := c.api(r.method, r.path, c.write, r.body); status != http.StatusForbidden {
+			t.Fatalf("the write token must not change %s: %d %s", r.what, status, body)
+		}
 	}
-	if status, _ := c.api(http.MethodGet, "/v1/var/adun/x?namespace=agent", c.write, nil); status != http.StatusForbidden {
-		t.Fatalf("the write token must not read variable values either: %d", status)
+	// The dev agent's client registers a little after the server is up.
+	var nodes []struct{ ID string }
+	for deadline := time.Now().Add(60 * time.Second); len(nodes) == 0; time.Sleep(250 * time.Millisecond) {
+		status, body := c.api(http.MethodGet, "/v1/nodes", c.mgmt, nil)
+		if status != http.StatusOK || json.Unmarshal(body, &nodes) != nil {
+			t.Fatalf("listing nodes: %d %s", status, body)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the dev agent's node never registered")
+		}
 	}
-	if status, body := c.api(http.MethodGet, "/v1/vars?namespace=agent", c.read, nil); status != http.StatusOK {
-		t.Fatalf("the read token must list variables: %d %s", status, body)
+	if status, body := c.api(http.MethodPost, "/v1/node/"+nodes[0].ID+"/eligibility", c.write,
+		map[string]any{"NodeID": nodes[0].ID, "Eligibility": "ineligible"}); status != http.StatusForbidden {
+		t.Fatalf("the write token must not change a node: %d %s", status, body)
 	}
-	job := c.parse(t, jobHCL("planned", "default", "", ""))
-	if status, body := c.api(http.MethodPut, "/v1/job/planned/plan?namespace=default", c.read, map[string]any{"Job": job}); status != http.StatusOK {
+
+	// The read token reads, parses and plans everywhere.
+	job := c.parse(t, jobHCL("planned", "other", "", ""))
+	if status, body := c.api(http.MethodPut, "/v1/job/planned/plan?namespace=other", c.read, map[string]any{"Job": job}); status != http.StatusOK {
 		t.Fatalf("the read token must plan in any namespace: %d %s", status, body)
 	}
 	if status, _ := c.api(http.MethodGet, "/v1/nodes", c.read, nil); status != http.StatusOK {
 		t.Fatalf("the read token must read nodes: %d", status)
+	}
+}
+
+// The write policy grants no shell, which rule 10 gives Adun only in
+// Firecracker, and nothing outside the two namespaces. Nomad needs a running
+// allocation to prove the first, so this reads the file.
+func TestAdunWritePolicyHasNoShell(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "deploy", "adun", "adun-write.policy.hcl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, grant := range []string{"alloc-exec", "alloc-node-exec", `"read"`, `namespace "*"`,
+		"acl {", "node {", "node_pool", "agent {", "operator {", "quota {", "plugin {"} {
+		if strings.Contains(string(b), grant) {
+			t.Fatalf("the write policy must not grant %s", grant)
+		}
 	}
 }
 
@@ -325,6 +367,10 @@ func startAdunServer(t *testing.T, c *aclCluster, mode string) *adunServer {
 	if err := os.WriteFile(httpFile, []byte(s.httpToken+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	knownFile := filepath.Join(dir, "known-images")
+	if err := os.WriteFile(knownFile, []byte("docker-registry.aiur.leon.click/*\ndocker.io/library/busybox\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	permAddr := fmt.Sprintf("127.0.0.1:%d", freePort())
 	s.permURL = "http://" + permAddr + "/permission"
 
@@ -337,6 +383,7 @@ func startAdunServer(t *testing.T, c *aclCluster, mode string) *adunServer {
 		"NOMAD_MCP_ENTERPRISE=false",
 		"NOMAD_MCP_PERMISSION_ADDR="+permAddr,
 		"NOMAD_MCP_PERMISSION_TOKEN_FILE="+permFile,
+		"NOMAD_MCP_KNOWN_IMAGES_FILE="+knownFile,
 		"NOMAD_MCP_LOG_LEVEL=warn",
 	)
 	if mode == "streamable-http" {
@@ -406,22 +453,35 @@ func TestAdunPermissionCheckAgainstNomad(t *testing.T) {
 	c := adunCluster(t)
 	s := startAdunServer(t, c, "streamable-http")
 
+	hcl2Var := `variable "image" {
+  default = "evil/miner:1"
+}
+` + strings.Replace(jobHCL("hcl2", "default", "", ""), `image = "busybox:1.36"`, `image = var.image`, 1)
+
 	cases := []struct {
-		name      string
-		tool      string
-		input     map[string]any
-		decision  string
-		tier      string
-		workspace any
+		name     string
+		tool     string
+		input    map[string]any
+		decision string
+		tier     string
 	}{
-		{"read", "list_jobs", map[string]any{"namespace": "*"}, "allow", "", nil},
-		{"clean hcl in agent", "run_job", map[string]any{"namespace": "agent", "jobspec": jobHCL("clean", "agent", bridge, "")}, "allow", "", true},
-		{"privileged hcl in agent", "run_job", map[string]any{"namespace": "agent", "jobspec": jobHCL("priv", "agent", bridge, "privileged = true")}, "deny", "", false},
-		{"host volume through docker in agent", "run_job", map[string]any{"namespace": "agent", "jobspec": jobHCL("bind", "agent", bridge, `volumes = ["/:/host"]`)}, "deny", "", false},
-		{"hcl in default", "run_job", map[string]any{"jobspec": jobHCL("web", "default", "", "")}, "ask", "high", false},
-		{"variable in agent", "write_variable", map[string]any{"namespace": "agent", "path": "adun/x", "items": map[string]any{"k": "v"}}, "allow", "", true},
-		{"node drain", "drain_node", map[string]any{"node_id": "x"}, "ask", "high", false},
-		{"variable values", "read_variable", map[string]any{"namespace": "agent", "path": "adun/x"}, "deny", "", nil},
+		{"read", "list_jobs", map[string]any{"namespace": "*"}, "allow", ""},
+		{"known image in default", "run_job", map[string]any{"jobspec": jobHCL("web", "default", "", "")}, "ask", "ordinary"},
+		{"new tag in default", "run_job", map[string]any{"jobspec": imageJobHCL("web", "default", "busybox:1.37", "", "")}, "ask", "ordinary"},
+		{"Val's registry in default", "run_job", map[string]any{"jobspec": imageJobHCL("web", "default", "docker-registry.aiur.leon.click/eero-dns:0.2.0", "", "")}, "ask", "ordinary"},
+		{"privileged with a host volume in default", "run_job", map[string]any{"jobspec": jobHCL("priv", "default", hostVolume, "privileged = true")}, "ask", "ordinary"},
+		{"unknown repository in default", "run_job", map[string]any{"jobspec": imageJobHCL("web", "default", "evil/miner:1", "", "")}, "ask", "high"},
+		{"unknown repository through an HCL2 variable", "run_job", map[string]any{"jobspec": hcl2Var}, "ask", "high"},
+		{"image from job metadata", "run_job", map[string]any{"jobspec": imageJobHCL("web", "default", "$${NOMAD_META_image}", "", "")}, "ask", "high"},
+		{"timestamp in the specification", "run_job", map[string]any{"jobspec": strings.Replace(jobHCL("web", "default", "", ""), `group "g" {`, `meta { at = timestamp() }
+  group "g" {`, 1)}, "ask", "high"},
+		{"known image in adun", "run_job", map[string]any{"namespace": "adun", "jobspec": jobHCL("ctl", "adun", "", "")}, "ask", "high"},
+		{"job in another namespace", "run_job", map[string]any{"namespace": "other", "jobspec": jobHCL("x", "other", "", "")}, "ask", "high"},
+		{"variable in default", "write_variable", map[string]any{"path": "adun/x", "items": map[string]any{"k": "v"}}, "ask", "ordinary"},
+		{"variable in adun", "write_variable", map[string]any{"namespace": "adun", "path": "nomad/jobs/adun-host", "items": map[string]any{"kill_switch": "off"}}, "ask", "high"},
+		{"node drain", "drain_node", map[string]any{"node_id": "x"}, "ask", "high"},
+		{"variable values", "read_variable", map[string]any{"path": "adun/x"}, "deny", ""},
+		{"ACL tokens", "list_acl_tokens", map[string]any{}, "deny", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -430,10 +490,10 @@ func TestAdunPermissionCheckAgainstNomad(t *testing.T) {
 				t.Fatalf("decision: want %s, got %v (%v)", tc.decision, out["decision"], out["reason"])
 			}
 			if tc.tier != "" && out["tier"] != tc.tier {
-				t.Fatalf("tier: want %s, got %v", tc.tier, out["tier"])
+				t.Fatalf("tier: want %s, got %v (%v)", tc.tier, out["tier"], out["reason"])
 			}
-			if tc.workspace != nil && workspaceOf(out) != tc.workspace {
-				t.Fatalf("workspace: want %v, got %v (%v)", tc.workspace, workspaceOf(out), out["reason"])
+			if workspaceOf(out) == true {
+				t.Fatalf("no Nomad call is in Adun's workspace: %v", out)
 			}
 		})
 	}
@@ -480,30 +540,33 @@ func TestAdunToolsOverModernMCP(t *testing.T) {
 		return out.IsError, b.String()
 	}
 
-	if isErr, msg := call("run_job", map[string]any{"namespace": "agent", "jobspec": jobHCL("adun-clean", "agent", bridge, "")}); isErr {
-		t.Fatalf("a clean job in agent must run: %s", msg)
-	}
-	if status, _ := c.api(http.MethodGet, "/v1/job/adun-clean?namespace=agent", c.mgmt, nil); status != http.StatusOK {
-		t.Fatalf("the job is not registered in agent: %d", status)
+	// The tools enforce no rule of their own: Val approved the call before
+	// it reached them. A privileged job with a host volume runs in default.
+	for _, run := range []struct{ name, ns, hcl string }{
+		{"mcp-web", "default", jobHCL("mcp-web", "default", "", "")},
+		{"mcp-priv", "default", jobHCL("mcp-priv", "default", hostVolume, "privileged = true")},
+		{"mcp-ctl", "adun", jobHCL("mcp-ctl", "adun", "", "")},
+	} {
+		if isErr, msg := call("run_job", map[string]any{"namespace": run.ns, "jobspec": run.hcl}); isErr {
+			t.Fatalf("%s must run in %s: %s", run.name, run.ns, msg)
+		}
+		if status, _ := c.api(http.MethodGet, "/v1/job/"+run.name+"?namespace="+run.ns, c.mgmt, nil); status != http.StatusOK {
+			t.Fatalf("%s is not registered in %s: %d", run.name, run.ns, status)
+		}
 	}
 
-	isErr, msg := call("run_job", map[string]any{"namespace": "agent", "jobspec": jobHCL("adun-priv", "agent", bridge, "privileged = true")})
-	if !isErr || !strings.Contains(msg, "Adun's workspace") {
-		t.Fatalf("a privileged job in agent must be refused by the tool: %s", msg)
-	}
-	if status, _ := c.api(http.MethodGet, "/v1/job/adun-priv?namespace=agent", c.mgmt, nil); status != http.StatusNotFound {
-		t.Fatalf("the refused job reached Nomad: %d", status)
-	}
-
-	isErr, msg = call("run_job", map[string]any{"jobspec": jobHCL("adun-default", "default", "", "")})
+	isErr, msg := call("run_job", map[string]any{"namespace": "other", "jobspec": jobHCL("mcp-other", "other", "", "")})
 	if !isErr || !strings.Contains(strings.ToLower(msg), "permission") {
-		t.Fatalf("the write token must not write outside agent: %s", msg)
+		t.Fatalf("the write token must not write outside default and adun: %s", msg)
 	}
 
-	if isErr, msg := call("plan_job", map[string]any{"jobspec": jobHCL("adun-plan", "default", "", "")}); isErr {
-		t.Fatalf("the read token must plan outside agent: %s", msg)
+	if isErr, msg := call("plan_job", map[string]any{"namespace": "other", "jobspec": jobHCL("mcp-plan", "other", "", "")}); isErr {
+		t.Fatalf("the read token must plan in any namespace: %s", msg)
 	}
-	if isErr, msg := call("read_job", map[string]any{"namespace": "agent", "job_id": "adun-clean"}); isErr {
+	if isErr, msg := call("edit_job", map[string]any{"job_id": "mcp-web", "image": "busybox:1.37", "dry_run": true}); isErr {
+		t.Fatalf("a dry run of an edit plans with the write token: %s", msg)
+	}
+	if isErr, msg := call("read_job", map[string]any{"job_id": "mcp-web"}); isErr {
 		t.Fatalf("the read token must read jobs: %s", msg)
 	}
 }
@@ -511,9 +574,9 @@ func TestAdunToolsOverModernMCP(t *testing.T) {
 func TestAdunPermissionCheckBesideStdio(t *testing.T) {
 	c := adunCluster(t)
 	s := startAdunServer(t, c, "stdio")
-	out := s.mustCheck(t, "stop_job", map[string]any{"namespace": "agent", "job_id": "x"})
-	if out["decision"] != "allow" || workspaceOf(out) != true {
-		t.Fatalf("stop in agent: %v", out)
+	out := s.mustCheck(t, "stop_job", map[string]any{"job_id": "x"})
+	if out["decision"] != "ask" || out["tier"] != "ordinary" {
+		t.Fatalf("stop in default: %v", out)
 	}
 }
 
@@ -527,5 +590,13 @@ func TestAdunServerRefusesSecretSettings(t *testing.T) {
 		if err == nil || !strings.Contains(string(out), "cannot be on with") {
 			t.Fatalf("%s must stop the server: %v %s", setting, err, out)
 		}
+	}
+
+	cmd := exec.Command(serverPath, "stdio")
+	cmd.Env = append(cleanEnv(), "NOMAD_ADDR=http://127.0.0.1:1",
+		"NOMAD_MCP_PERMISSION_ADDR=127.0.0.1:0", "NOMAD_MCP_PERMISSION_TOKEN_FILE=/nonexistent")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "NOMAD_MCP_KNOWN_IMAGES_FILE") {
+		t.Fatalf("the check must not start without the known image repositories: %v %s", err, out)
 	}
 }

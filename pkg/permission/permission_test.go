@@ -23,13 +23,20 @@ import (
 	"github.com/suyash1603/nomad-mcp-server/internal/nomadtest"
 	"github.com/suyash1603/nomad-mcp-server/pkg/client"
 	"github.com/suyash1603/nomad-mcp-server/pkg/config"
+	"github.com/suyash1603/nomad-mcp-server/pkg/images"
 	"github.com/suyash1603/nomad-mcp-server/pkg/tools"
 )
 
 const testToken = "test-permission-token-0123456789abcdef"
 
-// fixture is a checker in front of a fake Nomad that holds jobs, allocations
-// and deployments in Adun's namespace and outside it.
+// knownList stands in for the file scripts/known-images.sh writes.
+const knownList = `docker-registry.aiur.leon.click/*
+docker.io/library/busybox
+docker.io/library/traefik
+`
+
+// fixture is a checker in front of a fake Nomad that holds Val's jobs in
+// namespace default and Adun's controls in namespace adun.
 type fixture struct {
 	t       *testing.T
 	nomad   *nomadtest.Server
@@ -39,7 +46,19 @@ type fixture struct {
 	cfg     *config.Config
 }
 
+func mustKnown(t *testing.T) *images.Known {
+	t.Helper()
+	k, err := images.Parse(strings.NewReader(knownList))
+	require.NoError(t, err)
+	return k
+}
+
 func newFixture(t *testing.T, mutate ...func(*config.Config)) *fixture {
+	t.Helper()
+	return newFixtureKnown(t, mustKnown(t), mutate...)
+}
+
+func newFixtureKnown(t *testing.T, known *images.Known, mutate ...func(*config.Config)) *fixture {
 	t.Helper()
 	fake := nomadtest.New(t)
 
@@ -51,11 +70,12 @@ func newFixture(t *testing.T, mutate ...func(*config.Config)) *fixture {
 		NomadToken:         "read-token-aaaaaaaaaaaaaaaaaaaaaaaa",
 		WriteToken:         "write-token-bbbbbbbbbbbbbbbbbbbbbbb",
 		NomadNamespace:     config.DefaultNomadNamespace,
-		WorkspaceNamespace: "agent",
+		OrdinaryNamespaces: []string{"default"},
+		ControlNamespace:   config.DefaultControlNamespace,
 		MaxLogBytes:        config.DefaultMaxLogBytes,
 		AllowDestructive:   true,
 		EnableHCDiag:       true,
-		AllowedNamespaces:  []string{"default", "agent"},
+		AllowedNamespaces:  []string{"default", "adun", "other"},
 	}
 	for _, m := range mutate {
 		m(cfg)
@@ -68,7 +88,7 @@ func newFixture(t *testing.T, mutate ...func(*config.Config)) *fixture {
 	for _, tool := range catalog {
 		gate.Classify(tool.Tool)
 	}
-	checker, err := NewChecker(p, gate, catalog)
+	checker, err := NewChecker(p, gate, catalog, known)
 	require.NoError(t, err)
 	handler, err := NewHandler(checker, testToken)
 	require.NoError(t, err)
@@ -78,8 +98,8 @@ func newFixture(t *testing.T, mutate ...func(*config.Config)) *fixture {
 	return f
 }
 
-func dockerJob(id, ns string, config map[string]any) *api.Job {
-	cfg := map[string]any{"image": "busybox:1.36"}
+func dockerJob(id, ns, image string, config map[string]any) *api.Job {
+	cfg := map[string]any{"image": image}
 	for k, v := range config {
 		cfg[k] = v
 	}
@@ -87,46 +107,44 @@ func dockerJob(id, ns string, config map[string]any) *api.Job {
 	return &api.Job{
 		ID: &id, Name: &id, Namespace: &ns, Version: &version,
 		TaskGroups: []*api.TaskGroup{{
-			Name:     ptr("g"),
-			Networks: []*api.NetworkResource{{Mode: "bridge"}},
-			Tasks:    []*api.Task{{Name: "t", Driver: "docker", Config: cfg}},
+			Name:  ptr("g"),
+			Tasks: []*api.Task{{Name: "t", Driver: "docker", Config: cfg}},
 		}},
 	}
 }
 
 const (
-	allocAgent      = "aaaaaaaa-0000-0000-0000-000000000001"
-	allocDefault    = "aaaaaaaa-0000-0000-0000-000000000002"
-	deployAgentOK   = "dddddddd-0000-0000-0000-000000000001"
-	deployAgentBad  = "dddddddd-0000-0000-0000-000000000002"
-	deployDefault   = "dddddddd-0000-0000-0000-000000000003"
-	deployAgentGone = "dddddddd-0000-0000-0000-000000000004"
+	allocDefault  = "aaaaaaaa-0000-0000-0000-000000000001"
+	allocAdun     = "aaaaaaaa-0000-0000-0000-000000000002"
+	deployDefault = "dddddddd-0000-0000-0000-000000000001"
+	deployAdun    = "dddddddd-0000-0000-0000-000000000002"
+
+	evilImage = "evil/miner:1"
 )
 
 func (f *fixture) loadState() {
-	ok := dockerJob("tidy", "agent", nil)
-	bad := dockerJob("rogue", "agent", map[string]any{"privileged": true})
-	vault := dockerJob("vaulted", "agent", nil)
-	vault.TaskGroups[0].Tasks[0].Vault = &api.Vault{Role: "agent"}
-	infra := dockerJob("traefik", "default", map[string]any{"network_mode": "host"})
+	// Val's own jobs use host networking, host volumes and raw_exec; rule 11
+	// lets Adun change them like Val does.
+	web := dockerJob("web", "default", "busybox:1.36", map[string]any{"network_mode": "host"})
+	web.TaskGroups[0].Volumes = map[string]*api.VolumeRequest{"data": {Name: "data", Type: "host", Source: "data"}}
+	rogue := dockerJob("rogue", "default", evilImage, nil)
+	meta := dockerJob("metaimg", "default", "${NOMAD_META_image}", nil)
+	host := dockerJob("adun-host", "adun", "docker-registry.aiur.leon.click/adun-opencode:1", nil)
 
-	for _, j := range []*api.Job{ok, bad, vault, infra} {
+	for _, j := range []*api.Job{web, rogue, meta, host} {
 		f.nomad.JSON("/v1/job/"+*j.ID, j)
 	}
-	// tidy's version 1 ran privileged; reverting to it must be refused.
-	old := dockerJob("tidy", "agent", map[string]any{"privileged": true})
+	// web's version 1 ran an image from an unknown repository.
+	old := dockerJob("web", "default", evilImage, nil)
 	old.Version = ptr(uint64(1))
-	f.nomad.JSON("/v1/job/tidy/versions", &api.JobVersionsResponse{Versions: []*api.Job{ok, old}})
-	f.nomad.JSON("/v1/job/rogue/versions", &api.JobVersionsResponse{Versions: []*api.Job{bad}})
-	f.nomad.JSON("/v1/job/traefik/versions", &api.JobVersionsResponse{Versions: []*api.Job{infra}})
+	f.nomad.JSON("/v1/job/web/versions", &api.JobVersionsResponse{Versions: []*api.Job{web, old}})
+	f.nomad.JSON("/v1/job/adun-host/versions", &api.JobVersionsResponse{Versions: []*api.Job{host}})
 
-	f.nomad.JSON("/v1/allocation/"+allocAgent, &api.Allocation{ID: allocAgent, Namespace: "agent", JobID: "tidy"})
-	f.nomad.JSON("/v1/allocation/"+allocDefault, &api.Allocation{ID: allocDefault, Namespace: "default", JobID: "traefik"})
+	f.nomad.JSON("/v1/allocation/"+allocDefault, &api.Allocation{ID: allocDefault, Namespace: "default", JobID: "web"})
+	f.nomad.JSON("/v1/allocation/"+allocAdun, &api.Allocation{ID: allocAdun, Namespace: "adun", JobID: "adun-host"})
 
-	f.nomad.JSON("/v1/deployment/"+deployAgentOK, &api.Deployment{ID: deployAgentOK, Namespace: "agent", JobID: "tidy", JobVersion: 3})
-	f.nomad.JSON("/v1/deployment/"+deployAgentBad, &api.Deployment{ID: deployAgentBad, Namespace: "agent", JobID: "rogue", JobVersion: 3})
-	f.nomad.JSON("/v1/deployment/"+deployDefault, &api.Deployment{ID: deployDefault, Namespace: "default", JobID: "traefik", JobVersion: 3})
-	f.nomad.JSON("/v1/deployment/"+deployAgentGone, &api.Deployment{ID: deployAgentGone, Namespace: "agent", JobID: "tidy", JobVersion: 9})
+	f.nomad.JSON("/v1/deployment/"+deployDefault, &api.Deployment{ID: deployDefault, Namespace: "default", JobID: "web", JobVersion: 3})
+	f.nomad.JSON("/v1/deployment/"+deployAdun, &api.Deployment{ID: deployAdun, Namespace: "adun", JobID: "adun-host", JobVersion: 3})
 
 	// The parse endpoint answers from the HCL's text, standing in for
 	// Nomad's own parser.
@@ -144,14 +162,14 @@ func (f *fixture) loadState() {
 			return
 		}
 		ns := ""
-		if strings.Contains(body.JobHCL, `namespace = "default"`) {
-			ns = "default"
+		if strings.Contains(body.JobHCL, `namespace = "adun"`) {
+			ns = "adun"
 		}
-		cfg := map[string]any{}
-		if strings.Contains(body.JobHCL, "privileged") {
-			cfg["privileged"] = true
+		image := "busybox:1.36"
+		if strings.Contains(body.JobHCL, "evil") {
+			image = evilImage
 		}
-		j := dockerJob("hcl", ns, cfg)
+		j := dockerJob("hcl", ns, image, nil)
 		if ns == "" {
 			j.Namespace = nil
 		}
@@ -169,18 +187,12 @@ func jsonSpec(t *testing.T, job *api.Job) string {
 
 // expect is what one check must answer.
 type expect struct {
-	decision  string
-	tier      string
-	workspace *bool
-	access    string
-	risks     []string
-	reason    string // a substring of the reason
+	decision string
+	tier     string
+	access   string
+	risks    []string
+	reason   string // a substring of the reason
 }
-
-var (
-	yes = ptr(true)
-	no  = ptr(false)
-)
 
 func (f *fixture) check(tool string, args map[string]any) checkResponse {
 	f.t.Helper()
@@ -204,9 +216,8 @@ func (f *fixture) assert(tool string, args map[string]any, want expect) {
 		access = accessWrite
 	}
 	require.Equal(f.t, access, got.Effects.Access, "%s access", tool)
-	if want.workspace != nil {
-		require.NotNil(f.t, got.Effects.Workspace, "%s workspace", tool)
-		require.Equal(f.t, *want.workspace, *got.Effects.Workspace, "%s workspace; reason: %s", tool, got.Reason)
+	if got.Effects.Workspace != nil {
+		require.False(f.t, *got.Effects.Workspace, "%s: no Nomad write is in Adun's workspace", tool)
 	}
 	require.ElementsMatch(f.t, want.risks, got.Effects.Risks, "%s risks", tool)
 	if want.reason != "" {
@@ -215,15 +226,19 @@ func (f *fixture) assert(tool string, args map[string]any, want expect) {
 }
 
 var (
-	workspaceAllow = expect{decision: decisionAllow, workspace: yes}
-	highInfra      = expect{decision: decisionAsk, tier: tierHigh, workspace: no, risks: []string{riskInfrastructure}}
-	ordinaryAsk    = expect{decision: decisionAsk, tier: tierOrdinary, workspace: no}
-	refused        = expect{decision: decisionDeny, workspace: no}
+	ordinaryAsk = expect{decision: decisionAsk, tier: tierOrdinary}
+	highInfra   = expect{decision: decisionAsk, tier: tierHigh, risks: []string{riskInfrastructure}}
+	highDelete  = expect{decision: decisionAsk, tier: tierHigh, risks: []string{riskDelete}}
+	refused     = expect{decision: decisionDeny}
 )
 
 func with(e expect, change func(*expect)) expect {
 	change(&e)
 	return e
+}
+
+func because(e expect, reason string) expect {
+	return with(e, func(x *expect) { x.reason = reason })
 }
 
 func TestEveryWriteToolIsClassified(t *testing.T) {
@@ -274,28 +289,32 @@ func TestSecretReadsAreDenied(t *testing.T) {
 	f.assert("read_variable", map[string]any{"path": "nomad/jobs/x", "keys_only": true},
 		expect{decision: decisionAllow, access: accessRead})
 	for _, p := range []string{"/web/secrets/vault_token", "web/secrets", "/web/local/../secrets/x", "/web/private/x", "/web/SECRETS/x"} {
-		f.assert("read_allocation_file", map[string]any{"alloc_id": allocAgent, "path": p}, denyRead)
+		f.assert("read_allocation_file", map[string]any{"alloc_id": allocDefault, "path": p}, denyRead)
 	}
-	f.assert("read_allocation_file", map[string]any{"alloc_id": allocAgent, "path": "/web/local/secretsauce.conf"},
+	f.assert("read_allocation_file", map[string]any{"alloc_id": allocDefault, "path": "/web/local/secretsauce.conf"},
 		expect{decision: decisionAllow, access: accessRead})
 	for _, tool := range []string{"list_acl_policies", "read_acl_policy", "list_acl_tokens", "read_acl_token", "list_acl_roles", "read_acl_role"} {
-		f.assert(tool, nil, with(denyRead, func(e *expect) { e.reason = "ACL tools are off" }))
+		f.assert(tool, nil, because(denyRead, "ACL tools are off"))
 	}
 }
 
 func TestJobWrites(t *testing.T) {
 	f := newFixture(t)
-	agent := map[string]any{"namespace": "agent"}
-	args := func(extra map[string]any) map[string]any {
-		out := map[string]any{}
-		for k, v := range agent {
-			out[k] = v
-		}
+	adun := func(extra map[string]any) map[string]any {
+		out := map[string]any{"namespace": "adun"}
 		for k, v := range extra {
 			out[k] = v
 		}
 		return out
 	}
+	rawExec := &api.Job{ID: ptr("cron"), TaskGroups: []*api.TaskGroup{{Name: ptr("g"), Tasks: []*api.Task{{
+		Name: "t", Driver: "raw_exec", Config: map[string]any{"command": "/usr/local/bin/backup"}}}}}}
+	privileged := dockerJob("new", "default", "busybox:1.36", map[string]any{"privileged": true, "volumes": []any{"/:/host"}})
+	withEnv := dockerJob("new", "default", "busybox:1.36", nil)
+	withEnv.TaskGroups[0].Tasks[0].Env = map[string]string{"NOTE": "timestamp() is only text in JSON"}
+	sidecar := dockerJob("new", "default", "busybox:1.36", nil)
+	sidecar.TaskGroups[0].Services = []*api.Service{{Name: "s", Connect: &api.ConsulConnect{
+		SidecarTask: &api.SidecarTask{Config: map[string]any{"image": "evil/envoy:1"}}}}}
 
 	cases := []struct {
 		name string
@@ -303,70 +322,86 @@ func TestJobWrites(t *testing.T) {
 		args map[string]any
 		want expect
 	}{
-		// run_job inspects the submitted specification.
-		{"json spec in agent", "run_job", args(map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "agent", nil))}), workspaceAllow},
-		{"json spec without namespace in agent", "run_job", args(map[string]any{"jobspec": jsonSpec(t, &api.Job{ID: ptr("new"), TaskGroups: dockerJob("new", "", nil).TaskGroups})}), workspaceAllow},
-		{"bare json job in agent", "run_job", args(map[string]any{"jobspec": mustJSON(t, dockerJob("new", "agent", nil))}), workspaceAllow},
-		{"privileged json spec in agent", "run_job", args(map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "agent", map[string]any{"privileged": true}))}),
-			with(refused, func(e *expect) { e.reason = "config.privileged" })},
-		{"host network json spec in agent", "run_job", args(map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "agent", map[string]any{"network_mode": "host"}))}),
-			with(refused, func(e *expect) { e.reason = "config.network_mode" })},
-		{"vault json spec in agent", "run_job", args(map[string]any{"jobspec": jsonSpec(t, func() *api.Job {
-			j := dockerJob("new", "agent", nil)
-			j.TaskGroups[0].Tasks[0].Vault = &api.Vault{}
-			return j
-		}())}), with(ordinaryAsk, func(e *expect) { e.reason = "Vault" })},
-		{"spec naming another namespace", "run_job", args(map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "default", nil))}),
-			with(refused, func(e *expect) { e.reason = `names namespace "default"` })},
-		{"spec in agent sent to default", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "agent", nil))},
-			with(refused, func(e *expect) { e.reason = `names namespace "agent"` })},
-		{"json spec in default", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "default", map[string]any{"privileged": true}))}, highInfra},
-		{"unparseable json in agent", "run_job", args(map[string]any{"jobspec": `{"Job": [`}),
-			with(ordinaryAsk, func(e *expect) { e.reason = "could not read the job" })},
-		{"missing spec", "run_job", args(nil), refused},
-		{"hcl spec in agent", "run_job", args(map[string]any{"jobspec": `job "hcl" { group "g" {} }`}), workspaceAllow},
-		{"privileged hcl spec in agent", "run_job", args(map[string]any{"jobspec": `job "hcl" { privileged }`}),
-			with(refused, func(e *expect) { e.reason = "config.privileged" })},
-		{"hcl spec naming default sent to agent", "run_job", args(map[string]any{"jobspec": `job "hcl" { namespace = "default" }`}),
-			with(refused, func(e *expect) { e.reason = `names namespace "default"` })},
-		{"hcl spec that does not parse", "run_job", args(map[string]any{"jobspec": `job "hcl" { broken`}),
-			with(ordinaryAsk, func(e *expect) { e.reason = "could not read the job" })},
-		{"hcl spec in default", "run_job", map[string]any{"jobspec": `job "hcl" { privileged }`}, highInfra},
+		// run_job checks the images of the submitted specification.
+		{"known image", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "default", "busybox:1.36", nil))},
+			because(ordinaryAsk, `Submit job "new" in namespace "default"`)},
+		{"spec without namespace", "run_job", map[string]any{"jobspec": jsonSpec(t, &api.Job{ID: ptr("new"), TaskGroups: dockerJob("new", "", "busybox:1.36", nil).TaskGroups})}, ordinaryAsk},
+		{"bare json job", "run_job", map[string]any{"jobspec": mustJSON(t, dockerJob("new", "default", "busybox:1.36", nil))}, ordinaryAsk},
+		{"new tag of a known repository", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "default", "docker.io/library/busybox:1.37", nil))}, ordinaryAsk},
+		{"image on Val's registry", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "default", "docker-registry.aiur.leon.click/eero-dns:0.2.0", nil))}, ordinaryAsk},
+		{"privileged job with a host bind", "run_job", map[string]any{"jobspec": jsonSpec(t, privileged)}, ordinaryAsk},
+		{"raw_exec job", "run_job", map[string]any{"jobspec": jsonSpec(t, rawExec)}, ordinaryAsk},
+		{"unstable function only in a JSON string", "run_job", map[string]any{"jobspec": jsonSpec(t, withEnv)}, ordinaryAsk},
+		{"unknown repository", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "default", evilImage, nil))},
+			because(highInfra, "docker.io/evil/miner")},
+		{"look-alike repository", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "default", "docker-registry.aiur.leon.click.evil.com/x:1", nil))}, highInfra},
+		{"unknown sidecar image", "run_job", map[string]any{"jobspec": jsonSpec(t, sidecar)}, because(highInfra, "sidecar_task")},
+		{"image from a variable", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "default", "${NOMAD_META_image}", nil))},
+			because(highInfra, "set at run time")},
+		{"image loaded from a file", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "default", "busybox:1.36", map[string]any{"load": "x.tar"}))},
+			because(highInfra, "loaded from a file")},
+		{"spec naming another namespace", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "adun", "busybox:1.36", nil))},
+			because(refused, `names namespace "adun"`)},
+		{"known image in adun", "run_job", adun(map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "adun", "busybox:1.36", nil))}),
+			because(highInfra, "Adun's own controls")},
+		{"job in another namespace", "run_job", map[string]any{"namespace": "other", "jobspec": jsonSpec(t, dockerJob("new", "other", "busybox:1.36", nil))},
+			because(highInfra, "outside the namespaces where Adun's changes are ordinary (default)")},
+		{"unparseable json", "run_job", map[string]any{"jobspec": `{"Job": [`}, because(highInfra, "could not read the job")},
+		{"missing spec", "run_job", nil, refused},
+		{"hcl spec", "run_job", map[string]any{"jobspec": `job "hcl" { group "g" {} }`}, ordinaryAsk},
+		{"hcl spec with an unknown image", "run_job", map[string]any{"jobspec": `job "hcl" { evil }`}, because(highInfra, "docker.io/evil/miner")},
+		{"hcl spec naming adun sent to default", "run_job", map[string]any{"jobspec": `job "hcl" { namespace = "adun" }`},
+			because(refused, `names namespace "adun"`)},
+		{"hcl spec that does not parse", "run_job", map[string]any{"jobspec": `job "hcl" { broken`}, because(highInfra, "could not read the job")},
+		{"hcl spec calling timestamp", "run_job", map[string]any{"jobspec": `job "hcl" { meta { t = timestamp() } }`},
+			because(highInfra, "timestamp()")},
+		{"hcl spec calling uuidv4 and bcrypt", "run_job", map[string]any{"jobspec": `job "hcl" { meta { a = uuidv4 () b = bcrypt("x") } }`},
+			because(highInfra, "uuidv4() and bcrypt()")},
 		{"namespace outside the allowlist", "run_job", map[string]any{"namespace": "secret", "jobspec": "{}"}, refused},
 
-		{"stop in agent", "stop_job", args(map[string]any{"job_id": "rogue"}), workspaceAllow},
-		{"purge in agent", "stop_job", args(map[string]any{"job_id": "tidy", "purge": true}),
-			with(workspaceAllow, func(e *expect) { e.risks = []string{riskDelete} })},
-		{"stop in default", "stop_job", map[string]any{"job_id": "traefik"}, highInfra},
-		{"purge in default", "stop_job", map[string]any{"job_id": "traefik", "purge": true},
+		{"stop in default", "stop_job", map[string]any{"job_id": "web"}, because(ordinaryAsk, `Stop job "web" in namespace "default"`)},
+		{"stop a job with an unknown image", "stop_job", map[string]any{"job_id": "rogue"}, ordinaryAsk},
+		{"purge in default", "stop_job", map[string]any{"job_id": "web", "purge": true}, highDelete},
+		{"stop in adun", "stop_job", adun(map[string]any{"job_id": "adun-host"}), highInfra},
+		{"purge in adun", "stop_job", adun(map[string]any{"job_id": "adun-host", "purge": true}),
 			with(highInfra, func(e *expect) { e.risks = []string{riskDelete, riskInfrastructure} })},
+		{"stop without a job", "stop_job", map[string]any{}, refused},
 
-		{"scale a clean job in agent", "scale_task_group", args(map[string]any{"job_id": "tidy", "task_group": "g", "count": 2}), workspaceAllow},
-		{"scale a privileged job in agent", "scale_task_group", args(map[string]any{"job_id": "rogue", "task_group": "g", "count": 2}), refused},
-		{"scale a vault job in agent", "scale_task_group", args(map[string]any{"job_id": "vaulted", "task_group": "g", "count": 2}), ordinaryAsk},
-		{"scale a job that is not there", "scale_task_group", args(map[string]any{"job_id": "ghost", "task_group": "g", "count": 2}),
-			with(ordinaryAsk, func(e *expect) { e.reason = "could not read the job" })},
-		{"scale in default", "scale_task_group", map[string]any{"job_id": "traefik", "task_group": "g", "count": 0}, highInfra},
+		{"scale in default", "scale_task_group", map[string]any{"job_id": "web", "task_group": "g", "count": 2}, ordinaryAsk},
+		{"scale a job with an unknown image", "scale_task_group", map[string]any{"job_id": "rogue", "task_group": "g", "count": 2}, ordinaryAsk},
+		{"scale a job that is not there", "scale_task_group", map[string]any{"job_id": "ghost", "task_group": "g", "count": 2}, ordinaryAsk},
+		{"scale without a job", "scale_task_group", map[string]any{"task_group": "g", "count": 2}, refused},
+		{"scale in adun", "scale_task_group", adun(map[string]any{"job_id": "adun-host", "task_group": "g", "count": 0}), highInfra},
 
-		{"revert to a clean version", "revert_job_version", args(map[string]any{"job_id": "tidy", "version": 3}), workspaceAllow},
-		{"revert to a privileged version", "revert_job_version", args(map[string]any{"job_id": "tidy", "version": 1}),
-			with(refused, func(e *expect) { e.reason = "config.privileged" })},
-		{"revert to a missing version", "revert_job_version", args(map[string]any{"job_id": "tidy", "version": 7}), ordinaryAsk},
-		{"revert without a version", "revert_job_version", args(map[string]any{"job_id": "tidy"}), refused},
-		{"revert in default", "revert_job_version", map[string]any{"job_id": "traefik", "version": 3}, highInfra},
+		{"revert to a version with a known image", "revert_job_version", map[string]any{"job_id": "web", "version": 3}, ordinaryAsk},
+		{"revert to a version with an unknown image", "revert_job_version", map[string]any{"job_id": "web", "version": 1},
+			because(highInfra, "docker.io/evil/miner")},
+		{"revert to a missing version", "revert_job_version", map[string]any{"job_id": "web", "version": 7}, because(highInfra, "could not read the job")},
+		{"revert without a version", "revert_job_version", map[string]any{"job_id": "web"}, refused},
+		{"revert in adun", "revert_job_version", adun(map[string]any{"job_id": "adun-host", "version": 3}), highInfra},
 
-		{"dispatch a clean job", "dispatch_parameterized_job", args(map[string]any{"job_id": "tidy"}), workspaceAllow},
-		{"dispatch a privileged job", "dispatch_parameterized_job", args(map[string]any{"job_id": "rogue"}), refused},
-		{"dispatch in default", "dispatch_parameterized_job", map[string]any{"job_id": "traefik"}, highInfra},
+		{"dispatch a job with a known image", "dispatch_parameterized_job", map[string]any{"job_id": "web"}, ordinaryAsk},
+		{"dispatch a job whose image comes from its metadata", "dispatch_parameterized_job", map[string]any{"job_id": "metaimg", "meta": map[string]any{"image": "evil/x"}},
+			because(highInfra, "set at run time")},
+		{"dispatch a job with an unknown image", "dispatch_parameterized_job", map[string]any{"job_id": "rogue"}, highInfra},
+		{"dispatch in adun", "dispatch_parameterized_job", adun(map[string]any{"job_id": "adun-host"}), highInfra},
 
-		{"force a clean periodic job", "force_periodic_job", args(map[string]any{"job_id": "tidy"}), workspaceAllow},
-		{"force a privileged periodic job", "force_periodic_job", args(map[string]any{"job_id": "rogue"}), refused},
-		{"force in default", "force_periodic_job", map[string]any{"job_id": "traefik"}, highInfra},
+		{"force a periodic job", "force_periodic_job", map[string]any{"job_id": "rogue"}, ordinaryAsk},
+		{"force in adun", "force_periodic_job", adun(map[string]any{"job_id": "adun-host"}), highInfra},
 
-		{"edit a clean job", "edit_job", args(map[string]any{"job_id": "tidy", "image": "busybox:1.37"}), workspaceAllow},
-		{"edit a privileged job", "edit_job", args(map[string]any{"job_id": "rogue", "count": 1}), refused},
-		{"edit in default", "edit_job", map[string]any{"job_id": "traefik", "image": "traefik:3"}, highInfra},
-		{"dry run of an edit", "edit_job", map[string]any{"job_id": "traefik", "image": "traefik:3", "dry_run": true},
+		{"edit to a new tag", "edit_job", map[string]any{"job_id": "web", "image": "busybox:1.37"},
+			because(ordinaryAsk, `Change job "web" (g.t image: busybox:1.36 -> busybox:1.37) in namespace "default"`)},
+		{"edit to an unknown repository", "edit_job", map[string]any{"job_id": "web", "image": "evil/miner:2"},
+			because(highInfra, "docker.io/evil/miner")},
+		{"edit a job that already runs an unknown image", "edit_job", map[string]any{"job_id": "rogue", "count": 1}, highInfra},
+		{"edit metadata that an image reads", "edit_job", map[string]any{"job_id": "metaimg", "meta": map[string]any{"image": "evil/x"}},
+			because(highInfra, "set at run time")},
+		{"edit that changes nothing", "edit_job", map[string]any{"job_id": "web", "image": "busybox:1.36"}, because(refused, "changes nothing")},
+		{"edit the tool refuses", "edit_job", map[string]any{"job_id": "web", "priority": 500}, because(refused, "Invalid priority")},
+		{"edit a job that is not there", "edit_job", map[string]any{"job_id": "ghost", "count": 1}, because(highInfra, "could not read the job")},
+		{"edit in adun", "edit_job", adun(map[string]any{"job_id": "adun-host", "image": "docker-registry.aiur.leon.click/adun-opencode:2"}),
+			because(highInfra, "Adun's own controls")},
+		{"dry run of an edit", "edit_job", map[string]any{"job_id": "web", "image": "evil/miner:2", "dry_run": true},
 			expect{decision: decisionAllow, access: accessRead}},
 	}
 	for _, tc := range cases {
@@ -385,33 +420,27 @@ func TestAllocationAndDeploymentWrites(t *testing.T) {
 		args map[string]any
 		want expect
 	}{
-		{"restart in agent", "restart_allocation", map[string]any{"alloc_id": allocAgent, "namespace": "agent"}, workspaceAllow},
-		{"stop in agent", "stop_allocation", map[string]any{"alloc_id": allocAgent, "namespace": "agent"}, workspaceAllow},
-		{"signal in agent", "signal_allocation", map[string]any{"alloc_id": allocAgent, "namespace": "agent", "signal": "SIGHUP"}, workspaceAllow},
-		{"restart in default", "restart_allocation", map[string]any{"alloc_id": allocDefault}, highInfra},
-		{"stop in default", "stop_allocation", map[string]any{"alloc_id": allocDefault}, highInfra},
-		{"signal in default", "signal_allocation", map[string]any{"alloc_id": allocDefault, "signal": "SIGKILL"}, highInfra},
-		{"agent allocation named as default", "stop_allocation", map[string]any{"alloc_id": allocAgent},
-			with(refused, func(e *expect) { e.reason = `in namespace "agent", not "default"` })},
-		{"default allocation named as agent", "stop_allocation", map[string]any{"alloc_id": allocDefault, "namespace": "agent"},
-			with(refused, func(e *expect) { e.reason = `in namespace "default", not "agent"` })},
-		{"allocation that cannot be read", "stop_allocation", map[string]any{"alloc_id": "ffffffff-0000-0000-0000-000000000000", "namespace": "agent"},
-			with(highInfra, func(e *expect) { e.reason = "could not be read" })},
+		{"restart in default", "restart_allocation", map[string]any{"alloc_id": allocDefault}, because(ordinaryAsk, `of job "web" in namespace "default"`)},
+		{"stop in default", "stop_allocation", map[string]any{"alloc_id": allocDefault}, ordinaryAsk},
+		{"signal in default", "signal_allocation", map[string]any{"alloc_id": allocDefault, "signal": "SIGHUP"}, ordinaryAsk},
+		{"restart in adun", "restart_allocation", map[string]any{"alloc_id": allocAdun, "namespace": "adun"}, highInfra},
+		{"stop in adun", "stop_allocation", map[string]any{"alloc_id": allocAdun, "namespace": "adun"}, highInfra},
+		{"signal in adun", "signal_allocation", map[string]any{"alloc_id": allocAdun, "namespace": "adun", "signal": "SIGKILL"}, highInfra},
+		{"adun allocation named as default", "stop_allocation", map[string]any{"alloc_id": allocAdun},
+			because(highInfra, `in namespace "adun", which holds Adun's own controls`)},
+		{"default allocation named as adun", "stop_allocation", map[string]any{"alloc_id": allocDefault, "namespace": "adun"}, ordinaryAsk},
+		{"allocation that cannot be read", "stop_allocation", map[string]any{"alloc_id": "ffffffff-0000-0000-0000-000000000000"},
+			because(highInfra, "could not be read")},
 
-		{"promote a clean deployment", "promote_deployment", map[string]any{"deployment_id": deployAgentOK, "namespace": "agent"}, workspaceAllow},
-		{"promote a privileged deployment", "promote_deployment", map[string]any{"deployment_id": deployAgentBad, "namespace": "agent"}, refused},
-		{"promote a version that is gone", "promote_deployment", map[string]any{"deployment_id": deployAgentGone, "namespace": "agent"}, ordinaryAsk},
-		{"unblock a privileged deployment", "unblock_deployment", map[string]any{"deployment_id": deployAgentBad, "namespace": "agent"}, refused},
-		{"mark health in a clean deployment", "set_deployment_alloc_health", map[string]any{"deployment_id": deployAgentOK, "namespace": "agent", "healthy_allocation_ids": []any{allocAgent}}, workspaceAllow},
-		{"fail a privileged deployment", "fail_deployment", map[string]any{"deployment_id": deployAgentBad, "namespace": "agent"}, workspaceAllow},
-		{"pause a privileged deployment", "pause_deployment", map[string]any{"deployment_id": deployAgentBad, "namespace": "agent"}, workspaceAllow},
-		{"promote in default", "promote_deployment", map[string]any{"deployment_id": deployDefault}, highInfra},
-		{"fail in default", "fail_deployment", map[string]any{"deployment_id": deployDefault}, highInfra},
-		{"pause in default", "pause_deployment", map[string]any{"deployment_id": deployDefault}, highInfra},
-		{"unblock in default", "unblock_deployment", map[string]any{"deployment_id": deployDefault}, highInfra},
-		{"health in default", "set_deployment_alloc_health", map[string]any{"deployment_id": deployDefault, "unhealthy_allocation_ids": []any{allocDefault}}, highInfra},
-		{"agent deployment named as default", "fail_deployment", map[string]any{"deployment_id": deployAgentOK}, refused},
-		{"deployment that cannot be read", "pause_deployment", map[string]any{"deployment_id": "ffffffff-0000-0000-0000-000000000000", "namespace": "agent"}, highInfra},
+		{"promote in default", "promote_deployment", map[string]any{"deployment_id": deployDefault}, ordinaryAsk},
+		{"fail in default", "fail_deployment", map[string]any{"deployment_id": deployDefault}, ordinaryAsk},
+		{"pause in default", "pause_deployment", map[string]any{"deployment_id": deployDefault}, ordinaryAsk},
+		{"unblock in default", "unblock_deployment", map[string]any{"deployment_id": deployDefault}, ordinaryAsk},
+		{"health in default", "set_deployment_alloc_health", map[string]any{"deployment_id": deployDefault, "healthy_allocation_ids": []any{allocDefault}}, ordinaryAsk},
+		{"promote in adun", "promote_deployment", map[string]any{"deployment_id": deployAdun, "namespace": "adun"}, highInfra},
+		{"fail in adun", "fail_deployment", map[string]any{"deployment_id": deployAdun, "namespace": "adun"}, highInfra},
+		{"adun deployment named as default", "pause_deployment", map[string]any{"deployment_id": deployAdun}, highInfra},
+		{"deployment that cannot be read", "pause_deployment", map[string]any{"deployment_id": "ffffffff-0000-0000-0000-000000000000"}, highInfra},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -423,11 +452,12 @@ func TestAllocationAndDeploymentWrites(t *testing.T) {
 
 func TestVariableWrites(t *testing.T) {
 	f := newFixture(t)
-	f.assert("write_variable", map[string]any{"path": "adun/x", "namespace": "agent", "items": map[string]any{"k": "v"}}, workspaceAllow)
-	f.assert("delete_variable", map[string]any{"path": "adun/x", "namespace": "agent"},
-		with(workspaceAllow, func(e *expect) { e.risks = []string{riskDelete} }))
-	f.assert("write_variable", map[string]any{"path": "nomad/jobs/traefik", "items": map[string]any{"k": "v"}}, highInfra)
-	f.assert("delete_variable", map[string]any{"path": "nomad/jobs/traefik"},
+	f.assert("write_variable", map[string]any{"path": "nomad/jobs/web", "items": map[string]any{"k": "v"}},
+		because(ordinaryAsk, `Write variable "nomad/jobs/web" in namespace "default"`))
+	f.assert("delete_variable", map[string]any{"path": "nomad/jobs/web"}, highDelete)
+	f.assert("write_variable", map[string]any{"path": "nomad/jobs/adun-host", "namespace": "adun", "items": map[string]any{"kill_switch": "off"}},
+		because(highInfra, "Adun's own controls"))
+	f.assert("delete_variable", map[string]any{"path": "nomad/jobs/adun-host", "namespace": "adun"},
 		with(highInfra, func(e *expect) { e.risks = []string{riskDelete, riskInfrastructure} }))
 }
 
@@ -438,10 +468,10 @@ func TestClusterWritesAreHighTier(t *testing.T) {
 		"transfer_leadership", "create_quota", "write_sentinel_policy", "apply_recommendations", "dismiss_recommendations"}
 	deleting := []string{"purge_node", "delete_namespace", "delete_node_pool", "remove_raft_peer", "delete_quota", "delete_sentinel_policy"}
 	for _, tool := range plain {
-		f.assert(tool, map[string]any{"node_id": "n", "name": "agent", "peer_id": "p", "namespace": "agent"}, highInfra)
+		f.assert(tool, map[string]any{"node_id": "n", "name": "default", "peer_id": "p"}, because(highInfra, "Nomad cluster itself"))
 	}
 	for _, tool := range deleting {
-		f.assert(tool, map[string]any{"node_id": "n", "name": "agent", "peer_id": "p", "namespace": "agent"},
+		f.assert(tool, map[string]any{"node_id": "n", "name": "default", "peer_id": "p"},
 			with(highInfra, func(e *expect) { e.risks = []string{riskDelete, riskInfrastructure} }))
 	}
 }
@@ -465,18 +495,58 @@ func TestHCDiag(t *testing.T) {
 
 func TestServerSettingsDenyWrites(t *testing.T) {
 	ro := newFixture(t, func(c *config.Config) { c.ReadOnly = true })
-	ro.assert("stop_job", map[string]any{"job_id": "tidy", "namespace": "agent"},
-		with(refused, func(e *expect) { e.reason = "read-only" }))
-	ro.assert("read_job", map[string]any{"job_id": "tidy"}, expect{decision: decisionAllow, access: accessRead})
+	ro.assert("stop_job", map[string]any{"job_id": "web"}, because(refused, "read-only"))
+	ro.assert("read_job", map[string]any{"job_id": "web"}, expect{decision: decisionAllow, access: accessRead})
 
 	nd := newFixture(t, func(c *config.Config) { c.AllowDestructive = false })
-	nd.assert("purge_node", map[string]any{"node_id": "n"}, with(refused, func(e *expect) { e.reason = "destructive" }))
+	nd.assert("purge_node", map[string]any{"node_id": "n"}, because(refused, "destructive"))
 	nd.assert("set_node_eligibility", map[string]any{"node_id": "n"}, highInfra)
 }
 
-func TestWorkspaceRuleOff(t *testing.T) {
-	f := newFixture(t, func(c *config.Config) { c.WorkspaceNamespace = "" })
-	f.assert("stop_job", map[string]any{"job_id": "tidy", "namespace": "agent"}, highInfra)
+func TestNamespacesAreConfigurable(t *testing.T) {
+	two := newFixture(t, func(c *config.Config) { c.OrdinaryNamespaces = []string{"default", "other"} })
+	two.assert("stop_job", map[string]any{"job_id": "web", "namespace": "other"}, ordinaryAsk)
+	two.assert("stop_job", map[string]any{"job_id": "adun-host", "namespace": "adun"}, because(highInfra, "Adun's own controls"))
+
+	none := newFixture(t, func(c *config.Config) { c.OrdinaryNamespaces = nil })
+	none.assert("stop_job", map[string]any{"job_id": "web"}, because(highInfra, "are ordinary (none)"))
+
+	moved := newFixture(t, func(c *config.Config) { c.ControlNamespace = "other" })
+	moved.assert("stop_job", map[string]any{"job_id": "x", "namespace": "other"}, because(highInfra, "Adun's own controls"))
+	moved.assert("stop_job", map[string]any{"job_id": "adun-host", "namespace": "adun"}, because(highInfra, "outside the namespaces"))
+}
+
+func TestWithoutKnownImagesEveryImageIsHighTier(t *testing.T) {
+	f := newFixtureKnown(t, nil)
+	f.assert("run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "default", "busybox:1.36", nil))}, highInfra)
+	f.assert("stop_job", map[string]any{"job_id": "web"}, ordinaryAsk)
+}
+
+// No Nomad write is ever exempt from a prompt: rule 11 removed the agent
+// namespace, so the check never answers allow or claims the workspace for one.
+func TestNoWriteIsAllowedUnasked(t *testing.T) {
+	f := newFixture(t)
+	args := []map[string]any{
+		{"job_id": "web", "task_group": "g", "count": 1, "version": 3, "alloc_id": allocDefault, "deployment_id": deployDefault,
+			"path": "nomad/jobs/web", "node_id": "n", "name": "default", "peer_id": "p", "image": "busybox:1.37",
+			"jobspec": jsonSpec(t, dockerJob("web", "default", "busybox:1.36", nil))},
+		{"namespace": "adun", "job_id": "adun-host", "task_group": "g", "count": 1, "version": 3, "alloc_id": allocAdun,
+			"deployment_id": deployAdun, "path": "nomad/jobs/adun-host", "image": "busybox:1.37",
+			"jobspec": jsonSpec(t, dockerJob("adun-host", "adun", "busybox:1.36", nil))},
+	}
+	for _, tool := range tools.Catalog(f.checker.p) {
+		name := tool.Tool.Name
+		if !f.checker.gate.IsMutating(name) {
+			continue
+		}
+		for _, a := range args {
+			got := f.check(name, a)
+			require.NotEqual(t, decisionAllow, got.Decision, "%s %v: %s", name, a["namespace"], got.Reason)
+			if got.Effects != nil && got.Effects.Workspace != nil {
+				require.False(t, *got.Effects.Workspace, name)
+			}
+		}
+	}
 }
 
 func TestUnknownAndUnofferedTools(t *testing.T) {
@@ -494,7 +564,7 @@ func TestUnknownAndUnofferedTools(t *testing.T) {
 	for _, tool := range offered {
 		gate.Classify(tool.Tool)
 	}
-	c, err := NewChecker(p, gate, offered)
+	c, err := NewChecker(p, gate, offered, mustKnown(t))
 	require.NoError(t, err)
 	got := c.Check(context.Background(), "create_acl_token", map[string]any{})
 	require.Equal(t, decisionDeny, got.Decision)
@@ -507,13 +577,13 @@ func TestUnclassifiedWriteIsDenied(t *testing.T) {
 	saved := assessors["stop_job"]
 	delete(assessors, "stop_job")
 	defer func() { assessors["stop_job"] = saved }()
-	f.assert("stop_job", map[string]any{"job_id": "tidy", "namespace": "agent"}, refused)
+	f.assert("stop_job", map[string]any{"job_id": "web"}, refused)
 }
 
 func TestSlowNomadStillAnswersInTime(t *testing.T) {
 	f := newFixture(t)
 	start := time.Now()
-	f.assert("run_job", map[string]any{"namespace": "agent", "jobspec": `job "hcl" { slow }`}, ordinaryAsk)
+	f.assert("run_job", map[string]any{"jobspec": `job "hcl" { slow }`}, because(highInfra, "could not read the job"))
 	require.Less(t, time.Since(start), 5*time.Second, "the warden gives up after 5 seconds")
 }
 
@@ -534,7 +604,7 @@ func TestClipCountsUTF16(t *testing.T) {
 
 func TestChecksUseTheReadToken(t *testing.T) {
 	f := newFixture(t)
-	f.check("stop_allocation", map[string]any{"alloc_id": allocAgent, "namespace": "agent"})
+	f.check("stop_allocation", map[string]any{"alloc_id": allocDefault})
 	require.Equal(t, f.cfg.NomadToken, f.nomad.Last("/v1/allocation/").Token())
 }
 

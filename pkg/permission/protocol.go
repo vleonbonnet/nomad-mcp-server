@@ -5,22 +5,23 @@
 //
 // Adun's warden asks each MCP server, before every tool call, what the call
 // does. This server answers from the Nomad cluster's own state: the namespace a
-// job, allocation or deployment is really in, and whether the job respects rule
-// 2 of Adun's design. The protocol is in Adun's doc/protocol.org, and its JSON
-// Schemas are in schema/.
+// job, allocation or deployment is really in, and the repositories of the
+// images a job would run. The protocol is in Adun's doc/protocol.org, and its
+// JSON Schemas are in schema/.
 //
-// The answers follow four rules:
+// The answers follow rule 11 of Adun's design:
 //
 //   - A read is allowed, with access "read".
-//   - A write reports access "write".
-//   - A write is in Adun's workspace, workspace true, only when its target is
-//     Adun's namespace and the job it runs respects rule 2.
-//   - A write outside Adun's namespace, or one that changes the cluster itself,
-//     is high tier with the risk "infrastructure".
+//   - A write reports access "write", and never claims Adun's workspace.
+//   - A write in one of Val's namespaces, "default" unless configured, asks
+//     at the ordinary tier.
+//   - A write asks at the high tier, with the risk "infrastructure", when it
+//     is in the namespace of Adun's own controls ("adun"), in any other
+//     namespace, or to the cluster itself, or when it submits a job with an
+//     image from a repository that no known job uses.
 //
 // The check never decides alone. The warden combines its answer with Val's
-// policy. And the tools enforce rule 2 again when they run, since a check and a
-// call are two moments.
+// policy.
 package permission
 
 // Protocol version this server speaks.

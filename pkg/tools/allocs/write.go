@@ -42,9 +42,6 @@ func RestartAllocation(p *client.Provider) server.ServerTool {
 				return utils.ErrorResult(errMsg)
 			}
 			_ = region
-			if msg := namespaceRefusal(p, namespace, alloc.Namespace); msg != "" {
-				return utils.ErrorResult(msg)
-			}
 
 			if alloc.ClientStatus != "running" {
 				return utils.ErrorResultf(
@@ -114,9 +111,6 @@ func StopAllocation(p *client.Provider) server.ServerTool {
 			if errMsg != "" {
 				return utils.ErrorResult(errMsg)
 			}
-			if msg := namespaceRefusal(p, namespace, alloc.Namespace); msg != "" {
-				return utils.ErrorResult(msg)
-			}
 
 			resp, err := nomad.Allocations().Stop(alloc, nil)
 			if err != nil {
@@ -183,9 +177,6 @@ func SignalAllocation(p *client.Provider) server.ServerTool {
 			if errMsg != "" {
 				return utils.ErrorResult(errMsg)
 			}
-			if msg := namespaceRefusal(p, namespace, alloc.Namespace); msg != "" {
-				return utils.ErrorResult(msg)
-			}
 
 			if alloc.ClientStatus != "running" {
 				return utils.ErrorResultf(
@@ -230,18 +221,6 @@ func SignalAllocation(p *client.Provider) server.ServerTool {
 			return utils.JSONResult(out)
 		},
 	}
-}
-
-// namespaceRefusal refuses a write to an allocation in another namespace than
-// the call names, when either is Adun's namespace. Adun's permission check
-// judges the allocation by the namespace it is really in, so the call must
-// not act on a different one than the check saw.
-func namespaceRefusal(p *client.Provider, requested, actual string) string {
-	if requested == actual || (!p.InWorkspace(requested) && !p.InWorkspace(actual)) {
-		return ""
-	}
-	return "Refused: this allocation is in namespace " + actual + ", not " + requested +
-		". Call again with namespace=" + actual + "."
 }
 
 func taskOrAll(task string) string {

@@ -15,7 +15,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/suyash1603/nomad-mcp-server/pkg/client"
-	"github.com/suyash1603/nomad-mcp-server/pkg/workspace"
+	"github.com/suyash1603/nomad-mcp-server/pkg/images"
 )
 
 // Budget is how long the check may spend on Nomad. Adun's warden waits 5
@@ -39,11 +39,18 @@ type Checker struct {
 	// offered holds the tools this server registered. A tool it does not
 	// offer cannot be called, so the check denies it.
 	offered map[string]bool
+
+	// known holds the image repositories Val's jobs already use (rule 11).
+	known *images.Known
+
+	ordinary map[string]bool
+	control  string
 }
 
 // NewChecker builds a Checker for the tools a server registered. The gate must
-// be the one that classified those tools.
-func NewChecker(p *client.Provider, gate *client.Gate, registered []server.ServerTool) (*Checker, error) {
+// be the one that classified those tools. known is the list of image
+// repositories that stay at the ordinary tier.
+func NewChecker(p *client.Provider, gate *client.Gate, registered []server.ServerTool, known *images.Known) (*Checker, error) {
 	nomad, err := p.NewReadClient(Budget)
 	if err != nil {
 		return nil, err
@@ -52,7 +59,12 @@ func NewChecker(p *client.Provider, gate *client.Gate, registered []server.Serve
 	for _, t := range registered {
 		offered[t.Tool.Name] = true
 	}
-	return &Checker{p: p, gate: gate, nomad: nomad, logger: p.Logger(), offered: offered}, nil
+	ordinary := map[string]bool{}
+	for _, ns := range p.Config().OrdinaryNamespaces {
+		ordinary[ns] = true
+	}
+	return &Checker{p: p, gate: gate, nomad: nomad, logger: p.Logger(), offered: offered,
+		known: known, ordinary: ordinary, control: p.Config().ControlNamespace}, nil
 }
 
 // Check answers one permission check.
@@ -88,7 +100,10 @@ func (c *Checker) Check(ctx context.Context, tool string, args map[string]any) c
 	return c.verdict(a)
 }
 
-// verdict turns an assessment into the protocol's answer.
+// verdict turns an assessment into the protocol's answer, by rule 11 of Adun's
+// design: a write in Val's namespaces asks at the ordinary tier, and a write
+// to Adun's own controls, to the cluster itself, or with a job image from an
+// unknown repository asks at the high tier.
 func (c *Checker) verdict(a assessment) checkResponse {
 	var risks []string
 	if a.deletes {
@@ -112,50 +127,64 @@ func (c *Checker) verdict(a assessment) checkResponse {
 		return deny(a.deny, writeEffects(risks))
 	}
 
+	high := func(reason string) checkResponse {
+		return ask(tierHigh, reason, a.resource, writeEffects(append(risks, riskInfrastructure)))
+	}
+
 	switch {
 	case a.host:
-		return ask(tierOrdinary, a.action+".", a.resource, writeEffects(risks))
+		return ask(tierFor(risks), a.action+".", a.resource, writeEffects(risks))
 
 	case a.cluster:
-		return ask(tierHigh, a.action+". This changes the Nomad cluster itself.", a.resource,
-			writeEffects(append(risks, riskInfrastructure)))
+		return high(a.action + ". This changes the Nomad cluster itself.")
 
 	case !a.known:
-		return ask(tierHigh, fmt.Sprintf("%s. The check treats it as infrastructure, because %s.",
-			a.action, a.why), a.resource, writeEffects(append(risks, riskInfrastructure)))
+		return high(fmt.Sprintf("%s. The check cannot tell which namespace this changes, because %s, "+
+			"so it asks as for Adun's own controls.", a.action, a.why))
 
-	case !c.p.InWorkspace(a.namespace):
-		reason := fmt.Sprintf("%s in namespace %q. This changes infrastructure outside Adun's namespace", a.action, a.namespace)
-		if ws := c.p.WorkspaceNamespace(); ws != "" {
-			reason += fmt.Sprintf(" %q", ws)
-		}
-		return ask(tierHigh, reason+".", a.resource, writeEffects(append(risks, riskInfrastructure)))
+	case a.namespace == c.control:
+		return high(fmt.Sprintf("%s in namespace %q, which holds Adun's own controls.", a.action, a.namespace))
+
+	case !c.ordinary[a.namespace]:
+		return high(fmt.Sprintf("%s in namespace %q, outside the namespaces where Adun's changes are "+
+			"ordinary (%s).", a.action, a.namespace, c.ordinaryList()))
 	}
 
-	// The target is Adun's namespace.
+	// A namespace of Val's own jobs. The job's images decide the tier.
 	if a.inspect {
 		if a.jobErr != nil {
-			return ask(tierOrdinary, fmt.Sprintf("%s in namespace %q. The check could not read the job "+
-				"to confirm it fits the workspace's rules: %s. The tool checks again before it runs.",
-				a.action, a.namespace, c.p.Redactor().Error(a.jobErr)), a.resource, writeEffects(risks))
+			return high(fmt.Sprintf("%s in namespace %q. The check could not read the job to check where "+
+				"its images come from: %s.", a.action, a.namespace, c.p.Redactor().Error(a.jobErr)))
 		}
-		report := workspace.Inspect(a.job)
-		if !report.Allowed() {
-			return deny(workspace.RefusalMessage(a.namespace, report), writeEffects(risks))
+		if a.unstable != "" {
+			return high(fmt.Sprintf("%s in namespace %q. The specification calls %s, so the job the tool "+
+				"submits can differ from the job this check read.", a.action, a.namespace, a.unstable))
 		}
-		if !report.OK() {
-			return ask(tierOrdinary, fmt.Sprintf("%s in namespace %q. It reaches beyond Adun's namespace: %s.",
-				a.action, a.namespace, workspace.Summary(report.Concerns)), a.resource, writeEffects(risks))
+		if report := images.Inspect(a.job, c.known); !report.OK() {
+			return high(fmt.Sprintf("%s in namespace %q, with an image from a repository that no known "+
+				"job uses: %s.", a.action, a.namespace, report.Summary()))
 		}
 	}
 
-	in := true
-	return checkResponse{
-		V:        protocolVersion,
-		Decision: decisionAllow,
-		Reason:   clip(fmt.Sprintf("%s in namespace %q, Adun's workspace.", a.action, a.namespace), maxReason),
-		Effects:  &effects{Access: accessWrite, Workspace: &in, Risks: risks},
+	return ask(tierFor(risks), fmt.Sprintf("%s in namespace %q.", a.action, a.namespace), a.resource,
+		writeEffects(risks))
+}
+
+// tierFor is the tier of a write with these risks. The warden makes every
+// risk high tier, so the check says so too.
+func tierFor(risks []string) string {
+	if len(risks) > 0 {
+		return tierHigh
 	}
+	return tierOrdinary
+}
+
+func (c *Checker) ordinaryList() string {
+	names := c.p.Config().OrdinaryNamespaces
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
 }
 
 func deny(reason string, e *effects) checkResponse {

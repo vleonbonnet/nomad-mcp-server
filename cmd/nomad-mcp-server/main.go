@@ -24,6 +24,7 @@ import (
 
 	"github.com/suyash1603/nomad-mcp-server/pkg/client"
 	"github.com/suyash1603/nomad-mcp-server/pkg/config"
+	"github.com/suyash1603/nomad-mcp-server/pkg/images"
 	"github.com/suyash1603/nomad-mcp-server/pkg/permission"
 	"github.com/suyash1603/nomad-mcp-server/pkg/prompts"
 	"github.com/suyash1603/nomad-mcp-server/pkg/resources"
@@ -228,7 +229,14 @@ func startPermission(cfg *config.Config, rt *runtime, logger *log.Logger) (func(
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", config.EnvPermissionTokenFile, err)
 	}
-	checker, err := permission.NewChecker(rt.provider, rt.gate, rt.tools)
+	known, err := images.Load(cfg.KnownImagesFile)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", config.EnvKnownImagesFile, err)
+	}
+	repositories, registries := known.Size()
+	logger.WithFields(log.Fields{"repositories": repositories, "registries": registries}).
+		Info("loaded the known image repositories")
+	checker, err := permission.NewChecker(rt.provider, rt.gate, rt.tools, known)
 	if err != nil {
 		return nil, err
 	}
@@ -448,7 +456,8 @@ func logStartup(cfg *config.Config, logger *log.Logger) {
 		"nomad_namespace":      cfg.NomadNamespace,
 		"nomad_token_set":      cfg.NomadToken != "",
 		"write_token_set":      cfg.WriteToken != "",
-		"workspace_namespace":  cfg.WorkspaceNamespace,
+		"ordinary_namespaces":  strings.Join(cfg.OrdinaryNamespaces, ","),
+		"control_namespace":    cfg.ControlNamespace,
 		"permission_addr":      cfg.PermissionAddr,
 		"read_only":            cfg.ReadOnly,
 		"allow_variable_reads": cfg.AllowVariableReads,

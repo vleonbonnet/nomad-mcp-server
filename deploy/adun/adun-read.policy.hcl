@@ -12,11 +12,11 @@ namespace "*" {
   }
 }
 
-node      { policy = "read" }
-agent     { policy = "read" }
-operator  { policy = "read" }
-quota     { policy = "read" }
-plugin    { policy = "read" }
+node { policy = "read" }
+agent { policy = "read" }
+operator { policy = "read" }
+quota { policy = "read" }
+plugin { policy = "read" }
 
 node_pool "*" {
   policy = "read"

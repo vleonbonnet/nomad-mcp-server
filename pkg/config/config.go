@@ -81,7 +81,9 @@ const (
 	// EnvWriteToken is the Nomad token for mutating tools. Like NOMAD_TOKEN it
 	// has no flag, so it never appears in a process listing.
 	EnvWriteToken          = "NOMAD_MCP_WRITE_TOKEN"
-	EnvWorkspaceNamespace  = "NOMAD_MCP_WORKSPACE_NAMESPACE"
+	EnvOrdinaryNamespaces  = "NOMAD_MCP_ORDINARY_NAMESPACES"
+	EnvControlNamespace    = "NOMAD_MCP_CONTROL_NAMESPACE"
+	EnvKnownImagesFile     = "NOMAD_MCP_KNOWN_IMAGES_FILE"
 	EnvPermissionAddr      = "NOMAD_MCP_PERMISSION_ADDR"
 	EnvPermissionTokenFile = "NOMAD_MCP_PERMISSION_TOKEN_FILE"
 	EnvHTTPTokenFile       = "NOMAD_MCP_HTTP_TOKEN_FILE"
@@ -163,9 +165,13 @@ const (
 	// missing half its catalog.
 	DefaultEnterprise = "auto"
 
-	// DefaultWorkspaceNamespace is Adun's own namespace. A job submitted there
-	// must respect rule 2; see pkg/workspace. An empty value turns the rule off.
-	DefaultWorkspaceNamespace = "agent"
+	// DefaultOrdinaryNamespaces holds Val's own jobs. Under rule 11 of Adun's
+	// design, Adun's writes there ask at the ordinary tier.
+	DefaultOrdinaryNamespaces = "default"
+
+	// DefaultControlNamespace holds Adun's own controls. Every write there asks
+	// at the high tier.
+	DefaultControlNamespace = "adun"
 )
 
 // scope says which command a setting's flag is registered on.
@@ -255,8 +261,12 @@ var settings = []setting{
 		ToolsetsFlagUsage()},
 
 	// --- Adun -------------------------------------------------------------
-	{"workspace-namespace", EnvWorkspaceNamespace, kindString, DefaultWorkspaceNamespace, scopeRoot,
-		"Adun's own namespace. Jobs there must use Docker only, with no privileged mode, host volumes or host network. Empty turns the rule off"},
+	{"ordinary-namespaces", EnvOrdinaryNamespaces, kindString, DefaultOrdinaryNamespaces, scopeRoot,
+		"Comma-separated namespaces where the permission check asks for writes at the ordinary tier. Writes elsewhere ask at the high tier"},
+	{"control-namespace", EnvControlNamespace, kindString, DefaultControlNamespace, scopeRoot,
+		"The namespace that holds Adun's own controls. Every write there asks at the high tier"},
+	{"known-images-file", EnvKnownImagesFile, kindString, "", scopeRoot,
+		"File of known image repositories, from scripts/known-images.sh. A job image from another repository asks at the high tier"},
 	{"permission-addr", EnvPermissionAddr, kindString, "", scopeRoot,
 		"Loopback host:port for Adun's POST /permission check, for example 127.0.0.1:8090 (default: off)"},
 	{"permission-token-file", EnvPermissionTokenFile, kindString, "", scopeRoot,
@@ -333,7 +343,9 @@ type Config struct {
 	// Adun. WriteToken is the Nomad token for mutating tools; reads keep
 	// NomadToken. PermissionAddr turns on the /permission check.
 	WriteToken          string
-	WorkspaceNamespace  string
+	OrdinaryNamespaces  []string
+	ControlNamespace    string
+	KnownImagesFile     string
 	PermissionAddr      string
 	PermissionTokenFile string
 	HTTPTokenFile       string
@@ -455,7 +467,9 @@ func Load() (*Config, error) {
 		Toolsets:           splitList(strings.ToLower(viper.GetString("toolsets"))),
 
 		WriteToken:          viper.GetString("write-token"),
-		WorkspaceNamespace:  strings.TrimSpace(viper.GetString("workspace-namespace")),
+		OrdinaryNamespaces:  splitList(viper.GetString("ordinary-namespaces")),
+		ControlNamespace:    strings.TrimSpace(viper.GetString("control-namespace")),
+		KnownImagesFile:     strings.TrimSpace(viper.GetString("known-images-file")),
 		PermissionAddr:      strings.TrimSpace(viper.GetString("permission-addr")),
 		PermissionTokenFile: strings.TrimSpace(viper.GetString("permission-token-file")),
 		HTTPTokenFile:       strings.TrimSpace(viper.GetString("http-token-file")),
@@ -578,6 +592,10 @@ func (c *Config) validatePermission() error {
 		if c.PermissionTokenFile != "" {
 			return fmt.Errorf("%s is set but %s is not", EnvPermissionTokenFile, EnvPermissionAddr)
 		}
+		if c.KnownImagesFile != "" {
+			return fmt.Errorf("%s is set but %s is not: only the permission check reads it",
+				EnvKnownImagesFile, EnvPermissionAddr)
+		}
 		return nil
 	}
 	if c.PermissionTokenFile == "" {
@@ -598,6 +616,23 @@ func (c *Config) validatePermission() error {
 		if refused.on {
 			return fmt.Errorf("%s cannot be on with %s: Adun's agent must never read secrets "+
 				"or change access control through this server", refused.name, EnvPermissionAddr)
+		}
+	}
+	if c.KnownImagesFile == "" {
+		return fmt.Errorf("%s requires %s: without it, every job image is from an unknown repository",
+			EnvPermissionAddr, EnvKnownImagesFile)
+	}
+	if c.ControlNamespace == "" || c.ControlNamespace == "*" {
+		return fmt.Errorf("%s must name one namespace, the one that holds Adun's own controls", EnvControlNamespace)
+	}
+	for _, ns := range c.OrdinaryNamespaces {
+		if ns == "*" {
+			return fmt.Errorf("%s cannot be *: name each namespace whose writes ask at the ordinary tier",
+				EnvOrdinaryNamespaces)
+		}
+		if ns == c.ControlNamespace {
+			return fmt.Errorf("namespace %q cannot be in %s and be %s: every write in Adun's controls asks at the high tier",
+				ns, EnvOrdinaryNamespaces, EnvControlNamespace)
 		}
 	}
 	return nil
