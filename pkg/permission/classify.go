@@ -37,6 +37,15 @@ type assessment struct {
 	known     bool
 	why       string
 
+	// jobID is the job the write changes, when it changes one: the job
+	// itself, the job of an allocation or a deployment, or the job whose
+	// variables a path under nomad/jobs/ holds. The check compares it with the
+	// protected jobs.
+	jobID string
+	// everyJob marks a write to the variable nomad/jobs, which every job in
+	// the namespace reads, protected jobs included.
+	everyJob bool
+
 	// cluster marks a write to the cluster itself: nodes, servers, namespaces,
 	// node pools, quotas and policies.
 	cluster bool
@@ -163,6 +172,7 @@ var assessors = map[string]assessor{
 		}
 		a.job = job
 		id := deref(job.ID)
+		a.jobID = id
 		a.action = fmt.Sprintf("Submit job %q", id)
 		a.resource = resource(a.namespace, "job", id)
 		c.describePlan(ctx, &a, in, job, actionCreate, actionReplace, actionUnchanged)
@@ -231,12 +241,14 @@ var assessors = map[string]assessor{
 		a := c.namespaced(in, "Write variable %q", "variable")
 		a.action = fmt.Sprintf("Write variable %q", in.req.GetString("path", ""))
 		a.resource = resource(a.namespace, "variable", in.req.GetString("path", ""))
+		a.jobID, a.everyJob = variableJob(in.req.GetString("path", ""))
 		return a
 	},
 	"delete_variable": func(_ context.Context, c *Checker, in input) assessment {
 		a := c.namespaced(in, "Delete variable %q", "variable")
 		a.action = fmt.Sprintf("Delete variable %q", in.req.GetString("path", ""))
 		a.resource = resource(a.namespace, "variable", in.req.GetString("path", ""))
+		a.jobID, a.everyJob = variableJob(in.req.GetString("path", ""))
 		a.deletes = true
 		return a
 	},
@@ -303,6 +315,7 @@ func (c *Checker) namespacedJob(in input, action string) assessment {
 	if a.deny == "" && in.req.GetString("job_id", "") == "" {
 		a.deny = "The 'job_id' argument is required."
 	}
+	a.jobID = in.req.GetString("job_id", "")
 	return a
 }
 
@@ -323,6 +336,25 @@ func (c *Checker) storedJob(ctx context.Context, in input, action string, versio
 		a.job, a.jobErr = currentJob(c.nomad, id, q)
 	}
 	return a
+}
+
+// variableJob returns the job whose workload identity reads the variable at
+// path, or "" for a path outside nomad/jobs/. Nomad gives each task its job's
+// variables at nomad/jobs/<job>, and its group's and task's below that, so the
+// first segment after the prefix names the job. The kill switch of adun-host
+// is such a variable. every is true for nomad/jobs itself, which every task in
+// the namespace reads.
+func variableJob(path string) (job string, every bool) {
+	path = strings.Trim(path, "/")
+	if path == "nomad/jobs" {
+		return "", true
+	}
+	rest, ok := strings.CutPrefix(path, "nomad/jobs/")
+	if !ok {
+		return "", false
+	}
+	job, _, _ = strings.Cut(rest, "/")
+	return job, false
 }
 
 // dispatchMetaKeys names the metadata keys a dispatch sets, as the tool reads
@@ -378,6 +410,7 @@ func allocWrite(action string) assessor {
 		// The tool acts on this allocation whatever namespace the call names,
 		// so its own namespace decides the tier.
 		a.namespace = alloc.Namespace
+		a.jobID = alloc.JobID
 		a.action = fmt.Sprintf(action, id) + fmt.Sprintf(" of job %q", alloc.JobID)
 		a.resource = resource(alloc.Namespace, "alloc", id)
 		return a
@@ -399,6 +432,7 @@ func deploymentWrite(action string) assessor {
 			return a
 		}
 		a.namespace = d.Namespace
+		a.jobID = d.JobID
 		a.action = fmt.Sprintf(action, id) + fmt.Sprintf(" of job %q", d.JobID)
 		a.resource = resource(d.Namespace, "deployment", id)
 		return a

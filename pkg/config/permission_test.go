@@ -25,9 +25,9 @@ func TestPermissionCheckSettings(t *testing.T) {
 	require.ErrorContains(t, c.Validate(), EnvKnownImagesFile)
 
 	c.KnownImagesFile = "/local/known-images"
-	require.ErrorContains(t, c.Validate(), EnvControlNamespace)
+	require.ErrorContains(t, c.Validate(), EnvProtectedJobs)
 
-	c.ControlNamespace = DefaultControlNamespace
+	c.ProtectedJobs = splitList(DefaultProtectedJobs)
 	c.OrdinaryNamespaces = []string{DefaultOrdinaryNamespaces}
 	require.NoError(t, c.Validate())
 
@@ -50,20 +50,22 @@ func TestPermissionCheckSettings(t *testing.T) {
 	require.ErrorContains(t, imagesOnly.Validate(), EnvKnownImagesFile)
 }
 
-func TestNamespaceSettings(t *testing.T) {
+func TestNamespaceAndProtectedJobSettings(t *testing.T) {
 	base := func() *Config {
 		c := validBase()
 		c.PermissionAddr, c.PermissionTokenFile, c.KnownImagesFile = "127.0.0.1:8090", "/t", "/k"
-		c.OrdinaryNamespaces, c.ControlNamespace = []string{"default"}, "adun"
+		c.OrdinaryNamespaces, c.ProtectedJobs = []string{"default"}, []string{"adun-host", "litellm"}
 		return c
 	}
 	require.NoError(t, base().Validate())
 
 	for name, set := range map[string]func(*Config){
-		"wildcard control":    func(c *Config) { c.ControlNamespace = "*" },
-		"no control":          func(c *Config) { c.ControlNamespace = "" },
-		"wildcard ordinary":   func(c *Config) { c.OrdinaryNamespaces = []string{"default", "*"} },
-		"control is ordinary": func(c *Config) { c.OrdinaryNamespaces = []string{"default", "adun"} },
+		"wildcard ordinary":        func(c *Config) { c.OrdinaryNamespaces = []string{"default", "*"} },
+		"no protected job":         func(c *Config) { c.ProtectedJobs = nil },
+		"wildcard protected job":   func(c *Config) { c.ProtectedJobs = []string{"adun-*"} },
+		"protected child job":      func(c *Config) { c.ProtectedJobs = []string{"litellm/periodic-1"} },
+		"protected job with tab":   func(c *Config) { c.ProtectedJobs = []string{"adun\thost"} },
+		"protected job with space": func(c *Config) { c.ProtectedJobs = []string{"adun host"} },
 	} {
 		c := base()
 		set(c)
@@ -73,11 +75,26 @@ func TestNamespaceSettings(t *testing.T) {
 	none := base()
 	none.OrdinaryNamespaces = nil
 	require.NoError(t, none.Validate(), "with no ordinary namespace, every write asks at the high tier")
+
+	off := validBase()
+	off.ProtectedJobs = nil
+	require.NoError(t, off.Validate(), "without the check, no job needs protecting")
 }
 
-func TestNamespaceDefaults(t *testing.T) {
+func TestAdunDefaults(t *testing.T) {
 	require.Equal(t, []string{"default"}, splitList(DefaultOrdinaryNamespaces))
-	require.Equal(t, "adun", DefaultControlNamespace)
+	require.Equal(t, []string{"adun-host", "litellm", "litellm-budget-test"}, splitList(DefaultProtectedJobs))
+}
+
+func TestRemovedControlNamespaceStopsTheServer(t *testing.T) {
+	unset := func(string) (string, bool) { return "", false }
+	require.NoError(t, refuseRemoved(unset))
+	for _, v := range []string{"adun", ""} {
+		set := func(name string) (string, bool) { return v, name == EnvRemovedControlNamespace }
+		err := refuseRemoved(set)
+		require.ErrorContains(t, err, EnvRemovedControlNamespace)
+		require.ErrorContains(t, err, EnvProtectedJobs)
+	}
 }
 
 func TestValidateLoopbackAddr(t *testing.T) {

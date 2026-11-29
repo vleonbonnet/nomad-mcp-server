@@ -40,7 +40,7 @@ func adunHarness(t *testing.T) *harness {
 		h.nomad.Handle("POST "+route, accepted)
 	}
 
-	alloc := &api.Allocation{ID: "aaaaaaaa-0000-0000-0000-000000000001", Namespace: "adun", JobID: "adun-host", ClientStatus: "running"}
+	alloc := &api.Allocation{ID: "aaaaaaaa-0000-0000-0000-000000000001", Namespace: "other", JobID: "x", ClientStatus: "running"}
 	h.nomad.JSON("/v1/allocation/"+alloc.ID, alloc)
 	return h
 }
@@ -89,13 +89,13 @@ func TestRunJobSubmitsValsKindOfJob(t *testing.T) {
 func TestRunJobRefusesANamespaceMismatch(t *testing.T) {
 	h := adunHarness(t)
 	j := valJob("new", nil)
-	j.Namespace = ptrTo("adun")
+	j.Namespace = ptrTo("other")
 	msg := h.fails("run_job", map[string]any{"jobspec": specOf(t, j)})
-	require.Contains(t, msg, `names namespace "adun"`)
+	require.Contains(t, msg, `names namespace "other"`)
 	require.False(t, h.registered())
 
 	j.Namespace = ptrTo("default")
-	msg = h.fails("run_job", map[string]any{"namespace": "adun", "jobspec": specOf(t, j)})
+	msg = h.fails("run_job", map[string]any{"namespace": "other", "jobspec": specOf(t, j)})
 	require.Contains(t, msg, `names namespace "default"`)
 	require.False(t, h.registered())
 }
@@ -117,8 +117,8 @@ func TestAllocationWritesFollowTheAllocation(t *testing.T) {
 	h.nomad.Handle("PUT /v1/allocation/aaaaaaaa-0000-0000-0000-000000000001/stop", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"EvalID": nomadtest.EvalID})
 	})
-	// The permission check judged this allocation by its own namespace, adun,
-	// whatever the call names, and the tool stops that same allocation.
+	// The permission check judged this allocation by its own namespace and
+	// job, whatever the call names, and the tool stops that same allocation.
 	h.ok("stop_allocation", map[string]any{"alloc_id": "aaaaaaaa-0000-0000-0000-000000000001"})
 }
 

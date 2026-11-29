@@ -39,7 +39,7 @@ func testConfig(nomadURL string) *config.Config {
 		WriteToken:         writeToken,
 		NomadNamespace:     config.DefaultNomadNamespace,
 		OrdinaryNamespaces: []string{config.DefaultOrdinaryNamespaces},
-		ControlNamespace:   config.DefaultControlNamespace,
+		ProtectedJobs:      []string{"adun-host", "litellm", "litellm-budget-test"},
 		MaxLogBytes:        config.DefaultMaxLogBytes,
 		AllowDestructive:   true,
 		Enterprise:         "false",

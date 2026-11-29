@@ -457,7 +457,7 @@ func logStartup(cfg *config.Config, logger *log.Logger) {
 		"nomad_token_set":      cfg.NomadToken != "",
 		"write_token_set":      cfg.WriteToken != "",
 		"ordinary_namespaces":  strings.Join(cfg.OrdinaryNamespaces, ","),
-		"control_namespace":    cfg.ControlNamespace,
+		"protected_jobs":       strings.Join(cfg.ProtectedJobs, ","),
 		"permission_addr":      cfg.PermissionAddr,
 		"read_only":            cfg.ReadOnly,
 		"allow_variable_reads": cfg.AllowVariableReads,

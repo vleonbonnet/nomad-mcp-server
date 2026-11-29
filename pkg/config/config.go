@@ -82,11 +82,17 @@ const (
 	// has no flag, so it never appears in a process listing.
 	EnvWriteToken          = "NOMAD_MCP_WRITE_TOKEN"
 	EnvOrdinaryNamespaces  = "NOMAD_MCP_ORDINARY_NAMESPACES"
-	EnvControlNamespace    = "NOMAD_MCP_CONTROL_NAMESPACE"
+	EnvProtectedJobs       = "NOMAD_MCP_PROTECTED_JOBS"
 	EnvKnownImagesFile     = "NOMAD_MCP_KNOWN_IMAGES_FILE"
 	EnvPermissionAddr      = "NOMAD_MCP_PERMISSION_ADDR"
 	EnvPermissionTokenFile = "NOMAD_MCP_PERMISSION_TOKEN_FILE"
 	EnvHTTPTokenFile       = "NOMAD_MCP_HTTP_TOKEN_FILE"
+
+	// EnvRemovedControlNamespace named the namespace of Adun's own controls
+	// until rule 11 dropped it on 2026-11-29. Protected job names replace it.
+	// The server refuses to start while it is set, so that nobody relies on a
+	// setting that no longer protects anything.
+	EnvRemovedControlNamespace = "NOMAD_MCP_CONTROL_NAMESPACE"
 )
 
 // Defaults. Exported because the README, the tests, and the error messages all
@@ -169,9 +175,10 @@ const (
 	// design, Adun's writes there ask at the ordinary tier.
 	DefaultOrdinaryNamespaces = "default"
 
-	// DefaultControlNamespace holds Adun's own controls. Every write there asks
-	// at the high tier.
-	DefaultControlNamespace = "adun"
+	// DefaultProtectedJobs names the jobs that hold Adun's own controls, which
+	// run in default beside Val's jobs. Every write to them asks at the high
+	// tier.
+	DefaultProtectedJobs = "adun-host,litellm,litellm-budget-test"
 )
 
 // scope says which command a setting's flag is registered on.
@@ -263,8 +270,8 @@ var settings = []setting{
 	// --- Adun -------------------------------------------------------------
 	{"ordinary-namespaces", EnvOrdinaryNamespaces, kindString, DefaultOrdinaryNamespaces, scopeRoot,
 		"Comma-separated namespaces where the permission check asks for writes at the ordinary tier. Writes elsewhere ask at the high tier"},
-	{"control-namespace", EnvControlNamespace, kindString, DefaultControlNamespace, scopeRoot,
-		"The namespace that holds Adun's own controls. Every write there asks at the high tier"},
+	{"protected-jobs", EnvProtectedJobs, kindString, DefaultProtectedJobs, scopeRoot,
+		"Comma-separated job IDs that hold Adun's own controls. Every write to them, their child jobs, allocations, deployments and job variables asks at the high tier"},
 	{"known-images-file", EnvKnownImagesFile, kindString, "", scopeRoot,
 		"File of known image repositories, from scripts/known-images.sh. A job image from another repository asks at the high tier"},
 	{"permission-addr", EnvPermissionAddr, kindString, "", scopeRoot,
@@ -344,7 +351,7 @@ type Config struct {
 	// NomadToken. PermissionAddr turns on the /permission check.
 	WriteToken          string
 	OrdinaryNamespaces  []string
-	ControlNamespace    string
+	ProtectedJobs       []string
 	KnownImagesFile     string
 	PermissionAddr      string
 	PermissionTokenFile string
@@ -441,6 +448,9 @@ func usageWithEnv(s setting) string {
 
 // Load resolves the configuration and validates it.
 func Load() (*Config, error) {
+	if err := refuseRemoved(os.LookupEnv); err != nil {
+		return nil, err
+	}
 	c := &Config{
 		NomadAddr:          viper.GetString("nomad-addr"),
 		NomadToken:         viper.GetString("nomad-token"),
@@ -468,7 +478,7 @@ func Load() (*Config, error) {
 
 		WriteToken:          viper.GetString("write-token"),
 		OrdinaryNamespaces:  splitList(viper.GetString("ordinary-namespaces")),
-		ControlNamespace:    strings.TrimSpace(viper.GetString("control-namespace")),
+		ProtectedJobs:       splitList(viper.GetString("protected-jobs")),
 		KnownImagesFile:     strings.TrimSpace(viper.GetString("known-images-file")),
 		PermissionAddr:      strings.TrimSpace(viper.GetString("permission-addr")),
 		PermissionTokenFile: strings.TrimSpace(viper.GetString("permission-token-file")),
@@ -622,18 +632,31 @@ func (c *Config) validatePermission() error {
 		return fmt.Errorf("%s requires %s: without it, every job image is from an unknown repository",
 			EnvPermissionAddr, EnvKnownImagesFile)
 	}
-	if c.ControlNamespace == "" || c.ControlNamespace == "*" {
-		return fmt.Errorf("%s must name one namespace, the one that holds Adun's own controls", EnvControlNamespace)
-	}
 	for _, ns := range c.OrdinaryNamespaces {
 		if ns == "*" {
 			return fmt.Errorf("%s cannot be *: name each namespace whose writes ask at the ordinary tier",
 				EnvOrdinaryNamespaces)
 		}
-		if ns == c.ControlNamespace {
-			return fmt.Errorf("namespace %q cannot be in %s and be %s: every write in Adun's controls asks at the high tier",
-				ns, EnvOrdinaryNamespaces, EnvControlNamespace)
+	}
+	if len(c.ProtectedJobs) == 0 {
+		return fmt.Errorf("%s must name at least one job: rule 11 protects Adun's own controls by job name",
+			EnvProtectedJobs)
+	}
+	for _, id := range c.ProtectedJobs {
+		if strings.ContainsAny(id, "*/ \t") {
+			return fmt.Errorf("%s holds %q: name each job by its exact ID, with no wildcard, slash or space",
+				EnvProtectedJobs, id)
 		}
+	}
+	return nil
+}
+
+// refuseRemoved stops the server when a removed setting is still in its
+// environment.
+func refuseRemoved(lookup func(string) (string, bool)) error {
+	if _, set := lookup(EnvRemovedControlNamespace); set {
+		return fmt.Errorf("%s was removed: Adun's jobs run in default, and %s names the jobs that hold "+
+			"Adun's own controls. Unset %s", EnvRemovedControlNamespace, EnvProtectedJobs, EnvRemovedControlNamespace)
 	}
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,11 +27,11 @@ import (
 )
 
 // These tests run Adun's setup end to end: a throwaway Nomad with ACLs on, the
-// namespace adun, the two policies from deploy/adun applied as written, the two
-// tokens, and the built server answering both MCP and /permission. They prove
-// that the documented setup does what docs/ADUN.md says under rule 11: the
-// write token changes jobs in default and adun only, and the check asks at the
-// tier the rule sets.
+// two policies from deploy/adun applied as written, the two tokens, and the
+// built server answering both MCP and /permission. They prove that the
+// documented setup does what docs/ADUN.md says under rule 11: the write token
+// changes jobs in default only, and the check asks at the tier the rule sets,
+// high for the jobs that hold Adun's own controls.
 
 var (
 	aclOnce  sync.Once
@@ -131,10 +132,9 @@ func (c *aclCluster) bootstrap() error {
 
 	deploy := filepath.Join("..", "deploy", "adun")
 	steps := [][]string{
-		{"namespace", "apply", "-description", "Adun's own controls", "adun"},
-		{"namespace", "apply", "-description", "Neither Val's jobs nor Adun's controls", "other"},
+		{"namespace", "apply", "-description", "Outside Adun's reach", "other"},
 		{"acl", "policy", "apply", "-description", "Adun read-all", "adun-read", filepath.Join(deploy, "adun-read.policy.hcl")},
-		{"acl", "policy", "apply", "-description", "Adun write, default and adun", "adun-write", filepath.Join(deploy, "adun-write.policy.hcl")},
+		{"acl", "policy", "apply", "-description", "Adun write, default only", "adun-write", filepath.Join(deploy, "adun-write.policy.hcl")},
 	}
 	for _, args := range steps {
 		if out, err := c.nomad(args...); err != nil {
@@ -261,19 +261,24 @@ func TestAdunTokenControlsInNomad(t *testing.T) {
       mode = "host"
     }`, `privileged = true
         volumes = ["/etc:/host-etc"]`),
-		"a host volume":    jobHCL("hostvol", "default", hostVolume, ""),
-		"a job in adun":    jobHCL("ctl", "adun", "", ""),
-		"a host vol, adun": jobHCL("ctlvol", "adun", hostVolume, ""),
+		"a host volume": jobHCL("hostvol", "default", hostVolume, ""),
+		// The token cannot tell Adun's own jobs from Val's: the check asks
+		// Val's fingerprint for them.
+		"adun-host": jobHCL("adun-host", "default", "", ""),
 	} {
 		if status, body := register(hcl); status != http.StatusOK {
 			t.Fatalf("the write token must submit %s: %d %s", name, status, body)
 		}
 	}
 	if status, body := register(jobHCL("elsewhere", "other", "", "")); status != http.StatusForbidden {
-		t.Fatalf("the write token must not write outside default and adun: %d %s", status, body)
+		t.Fatalf("the write token must not write outside default: %d %s", status, body)
+	}
+	if status, body := c.api(http.MethodPut, "/v1/var/adun/x?namespace=other", c.write,
+		map[string]any{"Namespace": "other", "Path": "adun/x", "Items": map[string]string{"k": "v"}}); status != http.StatusForbidden {
+		t.Fatalf("the write token must not write variables outside default: %d %s", status, body)
 	}
 
-	for _, ns := range []string{"default", "adun"} {
+	for _, ns := range []string{"default"} {
 		if status, body := c.api(http.MethodPut, "/v1/var/adun/x?namespace="+ns, c.write,
 			map[string]any{"Namespace": ns, "Path": "adun/x", "Items": map[string]string{"k": "v"}}); status != http.StatusOK {
 			t.Fatalf("the write token must write variables in %s: %d %s", ns, status, body)
@@ -331,8 +336,8 @@ func TestAdunTokenControlsInNomad(t *testing.T) {
 }
 
 // The write policy grants no shell, which rule 10 gives Adun only in
-// Firecracker, and nothing outside the two namespaces. Nomad needs a running
-// allocation to prove the first, so this reads the file.
+// Firecracker, and nothing outside default. Nomad needs a running allocation
+// to prove the first, so this reads the file.
 func TestAdunWritePolicyHasNoShell(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "deploy", "adun", "adun-write.policy.hcl"))
 	if err != nil {
@@ -344,6 +349,9 @@ func TestAdunWritePolicyHasNoShell(t *testing.T) {
 			t.Fatalf("the write policy must not grant %s", grant)
 		}
 	}
+	if n := strings.Count(string(b), "namespace \""); n != 1 || !strings.Contains(string(b), `namespace "default" {`) {
+		t.Fatalf("the write policy must name namespace default and no other, found %d namespace blocks", n)
+	}
 }
 
 // adunServer is the built binary with Adun's settings.
@@ -353,7 +361,7 @@ type adunServer struct {
 	cmd                  *exec.Cmd
 }
 
-func startAdunServer(t *testing.T, c *aclCluster, mode string) *adunServer {
+func startAdunServer(t *testing.T, c *aclCluster, mode string, extraEnv ...string) *adunServer {
 	t.Helper()
 	dir := t.TempDir()
 	s := &adunServer{
@@ -386,6 +394,7 @@ func startAdunServer(t *testing.T, c *aclCluster, mode string) *adunServer {
 		"NOMAD_MCP_KNOWN_IMAGES_FILE="+knownFile,
 		"NOMAD_MCP_LOG_LEVEL=warn",
 	)
+	env = append(env, extraEnv...)
 	if mode == "streamable-http" {
 		port := freePort()
 		s.mcpURL = fmt.Sprintf("http://127.0.0.1:%d/mcp", port)
@@ -475,10 +484,15 @@ func TestAdunPermissionCheckAgainstNomad(t *testing.T) {
 		{"image from job metadata", "run_job", map[string]any{"jobspec": imageJobHCL("web", "default", "$${NOMAD_META_image}", "", "")}, "ask", "high"},
 		{"timestamp in the specification", "run_job", map[string]any{"jobspec": strings.Replace(jobHCL("web", "default", "", ""), `group "g" {`, `meta { at = timestamp() }
   group "g" {`, 1)}, "ask", "high"},
-		{"known image in adun", "run_job", map[string]any{"namespace": "adun", "jobspec": jobHCL("ctl", "adun", "", "")}, "ask", "high"},
+		{"submit adun-host", "run_job", map[string]any{"jobspec": imageJobHCL("adun-host", "default", "docker-registry.aiur.leon.click/adun-opencode:2", "", "")}, "ask", "high"},
+		{"submit litellm", "run_job", map[string]any{"jobspec": jobHCL("litellm", "default", "", "")}, "ask", "high"},
+		{"stop litellm-budget-test", "stop_job", map[string]any{"job_id": "litellm-budget-test"}, "ask", "high"},
+		{"scale adun-host", "scale_task_group", map[string]any{"job_id": "adun-host", "task_group": "g", "count": 0}, "ask", "high"},
+		{"submit a look-alike name", "run_job", map[string]any{"jobspec": jobHCL("litellm-ui", "default", "", "")}, "ask", "ordinary"},
 		{"job in another namespace", "run_job", map[string]any{"namespace": "other", "jobspec": jobHCL("x", "other", "", "")}, "ask", "high"},
 		{"variable in default", "write_variable", map[string]any{"path": "adun/x", "items": map[string]any{"k": "v"}}, "ask", "ordinary"},
-		{"variable in adun", "write_variable", map[string]any{"namespace": "adun", "path": "nomad/jobs/adun-host", "items": map[string]any{"kill_switch": "off"}}, "ask", "high"},
+		{"adun-host's kill switch variable", "write_variable", map[string]any{"path": "nomad/jobs/adun-host", "items": map[string]any{"kill_switch": "off"}}, "ask", "high"},
+		{"the variable every job reads", "write_variable", map[string]any{"path": "nomad/jobs", "items": map[string]any{"k": "v"}}, "ask", "high"},
 		{"node drain", "drain_node", map[string]any{"node_id": "x"}, "ask", "high"},
 		{"variable values", "read_variable", map[string]any{"path": "adun/x"}, "deny", ""},
 		{"ACL tokens", "list_acl_tokens", map[string]any{}, "deny", ""},
@@ -496,6 +510,144 @@ func TestAdunPermissionCheckAgainstNomad(t *testing.T) {
 				t.Fatalf("no Nomad call is in Adun's workspace: %v", out)
 			}
 		})
+	}
+}
+
+// rawJob is a job the dev agent runs without Docker.
+func rawJob(name, typ, extra, command string) string {
+	return fmt.Sprintf(`job %q {
+  namespace = "default"
+  type      = %q
+  %s
+  group "g" {
+    task "t" {
+      driver = "raw_exec"
+      config {
+        command = "/bin/sh"
+        args    = ["-c", %q]
+      }
+      resources {
+        cpu    = 50
+        memory = 32
+      }
+    }
+  }
+}
+`, name, typ, extra, command)
+}
+
+// TestAdunProtectedJobsAgainstNomad runs real jobs under protected names, set
+// through NOMAD_MCP_PROTECTED_JOBS, and checks the answers for their
+// allocations, deployments and child jobs, which the check learns from Nomad.
+func TestAdunProtectedJobsAgainstNomad(t *testing.T) {
+	c := adunCluster(t)
+	s := startAdunServer(t, c, "streamable-http", "NOMAD_MCP_PROTECTED_JOBS=e2e-ctl, e2e-budget")
+
+	register := func(hcl string) {
+		t.Helper()
+		job := c.parse(t, hcl)
+		if status, body := c.api(http.MethodPut, "/v1/jobs?namespace=default", c.mgmt, map[string]any{"Job": job}); status != http.StatusOK {
+			t.Fatalf("registering: %d %s", status, body)
+		}
+	}
+	register(rawJob("e2e-ctl", "service", "", "while true; do sleep 1; done"))
+	register(rawJob("e2e-ctl-copy", "service", "", "while true; do sleep 1; done"))
+	register(rawJob("e2e-budget", "batch", `periodic {
+    crons            = ["0 0 1 1 *"]
+    prohibit_overlap = true
+  }`, "true"))
+
+	allocOf := func(job string) string {
+		t.Helper()
+		var id string
+		eventually(t, 90*time.Second, job+" to have an allocation", func() bool {
+			status, body := c.api(http.MethodGet, "/v1/job/"+url.PathEscape(job)+"/allocations?namespace=default", c.mgmt, nil)
+			var allocs []struct{ ID string }
+			if status != http.StatusOK || json.Unmarshal(body, &allocs) != nil || len(allocs) == 0 {
+				return false
+			}
+			id = allocs[0].ID
+			return true
+		})
+		return id
+	}
+	ctl, copyAlloc := allocOf("e2e-ctl"), allocOf("e2e-ctl-copy")
+
+	// A forced launch of the periodic job runs as a child job.
+	if status, body := c.api(http.MethodPost, "/v1/job/e2e-budget/periodic/force?namespace=default", c.mgmt, nil); status != http.StatusOK {
+		t.Fatalf("forcing e2e-budget: %d %s", status, body)
+	}
+	var child string
+	eventually(t, 60*time.Second, "a child job of e2e-budget", func() bool {
+		status, body := c.api(http.MethodGet, "/v1/jobs?namespace=default&prefix=e2e-budget/", c.mgmt, nil)
+		var jobs []struct{ ID string }
+		if status != http.StatusOK || json.Unmarshal(body, &jobs) != nil || len(jobs) == 0 {
+			return false
+		}
+		child = jobs[0].ID
+		return true
+	})
+	childAlloc := allocOf(child)
+
+	var deployment struct{ ID string }
+	eventually(t, 60*time.Second, "a deployment of e2e-ctl", func() bool {
+		status, body := c.api(http.MethodGet, "/v1/job/e2e-ctl/deployment?namespace=default", c.mgmt, nil)
+		return status == http.StatusOK && json.Unmarshal(body, &deployment) == nil && deployment.ID != ""
+	})
+
+	cases := []struct {
+		name  string
+		tool  string
+		input map[string]any
+		tier  string
+		job   string
+	}{
+		{"restart its allocation", "restart_allocation", map[string]any{"alloc_id": ctl}, "high", "e2e-ctl"},
+		{"stop its allocation", "stop_allocation", map[string]any{"alloc_id": ctl}, "high", "e2e-ctl"},
+		{"signal its allocation", "signal_allocation", map[string]any{"alloc_id": ctl, "signal": "SIGHUP"}, "high", "e2e-ctl"},
+		{"pause its deployment", "pause_deployment", map[string]any{"deployment_id": deployment.ID}, "high", "e2e-ctl"},
+		{"fail its deployment", "fail_deployment", map[string]any{"deployment_id": deployment.ID}, "high", "e2e-ctl"},
+		{"edit it", "edit_job", map[string]any{"job_id": "e2e-ctl", "count": 2}, "high", "e2e-ctl"},
+		{"revert it", "revert_job_version", map[string]any{"job_id": "e2e-ctl", "version": 0}, "high", "e2e-ctl"},
+		{"stop it", "stop_job", map[string]any{"job_id": "e2e-ctl"}, "high", "e2e-ctl"},
+		{"force the periodic job", "force_periodic_job", map[string]any{"job_id": "e2e-budget"}, "high", "e2e-budget"},
+		{"stop its child job", "stop_job", map[string]any{"job_id": child}, "high", "e2e-budget"},
+		{"restart its child's allocation", "restart_allocation", map[string]any{"alloc_id": childAlloc}, "high", "e2e-budget"},
+		{"restart a look-alike's allocation", "restart_allocation", map[string]any{"alloc_id": copyAlloc}, "ordinary", ""},
+		{"edit a look-alike", "edit_job", map[string]any{"job_id": "e2e-ctl-copy", "count": 2}, "ordinary", ""},
+		{"the default list is replaced", "stop_job", map[string]any{"job_id": "adun-host"}, "ordinary", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := s.mustCheck(t, tc.tool, tc.input)
+			if out["decision"] != "ask" || out["tier"] != tc.tier {
+				t.Fatalf("want ask at %s, got %v at %v (%v)", tc.tier, out["decision"], out["tier"], out["reason"])
+			}
+			reason, _ := out["reason"].(string)
+			if tc.job != "" && !strings.Contains(reason, fmt.Sprintf("Job %q holds Adun's own controls", tc.job)) {
+				t.Fatalf("the reason must name the protected job %s: %s", tc.job, reason)
+			}
+			e, _ := out["effects"].(map[string]any)
+			risks, _ := e["risks"].([]any)
+			if tc.tier == "high" && (len(risks) == 0 || risks[len(risks)-1] != "infrastructure") {
+				t.Fatalf("a protected job's write carries the risk infrastructure: %v", e)
+			}
+		})
+	}
+
+	for _, job := range []string{"e2e-ctl", "e2e-ctl-copy", "e2e-budget"} {
+		_, _ = c.api(http.MethodDelete, "/v1/job/"+job+"?namespace=default&purge=true", c.mgmt, nil)
+	}
+}
+
+func TestAdunServerRefusesTheRemovedControlNamespace(t *testing.T) {
+	skipUnlessReady(t)
+	cmd := exec.Command(serverPath, "stdio")
+	cmd.Env = append(cleanEnv(), "NOMAD_ADDR=http://127.0.0.1:1", "NOMAD_MCP_CONTROL_NAMESPACE=adun")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "NOMAD_MCP_CONTROL_NAMESPACE was removed") ||
+		!strings.Contains(string(out), "NOMAD_MCP_PROTECTED_JOBS") {
+		t.Fatalf("a leftover NOMAD_MCP_CONTROL_NAMESPACE must stop the server: %v %s", err, out)
 	}
 }
 
@@ -545,7 +697,7 @@ func TestAdunToolsOverModernMCP(t *testing.T) {
 	for _, run := range []struct{ name, ns, hcl string }{
 		{"mcp-web", "default", jobHCL("mcp-web", "default", "", "")},
 		{"mcp-priv", "default", jobHCL("mcp-priv", "default", hostVolume, "privileged = true")},
-		{"mcp-ctl", "adun", jobHCL("mcp-ctl", "adun", "", "")},
+		{"adun-host", "default", jobHCL("adun-host", "default", "", "")},
 	} {
 		if isErr, msg := call("run_job", map[string]any{"namespace": run.ns, "jobspec": run.hcl}); isErr {
 			t.Fatalf("%s must run in %s: %s", run.name, run.ns, msg)
@@ -557,7 +709,7 @@ func TestAdunToolsOverModernMCP(t *testing.T) {
 
 	isErr, msg := call("run_job", map[string]any{"namespace": "other", "jobspec": jobHCL("mcp-other", "other", "", "")})
 	if !isErr || !strings.Contains(strings.ToLower(msg), "permission") {
-		t.Fatalf("the write token must not write outside default and adun: %s", msg)
+		t.Fatalf("the write token must not write outside default: %s", msg)
 	}
 
 	if isErr, msg := call("plan_job", map[string]any{"namespace": "other", "jobspec": jobHCL("mcp-plan", "other", "", "")}); isErr {

@@ -35,8 +35,8 @@ docker.io/library/busybox
 docker.io/library/traefik
 `
 
-// fixture is a checker in front of a fake Nomad that holds Val's jobs in
-// namespace default and Adun's controls in namespace adun.
+// fixture is a checker in front of a fake Nomad that holds Val's jobs and the
+// jobs of Adun's own controls side by side in namespace default.
 type fixture struct {
 	t       *testing.T
 	nomad   *nomadtest.Server
@@ -71,11 +71,11 @@ func newFixtureKnown(t *testing.T, known *images.Known, mutate ...func(*config.C
 		WriteToken:         "write-token-bbbbbbbbbbbbbbbbbbbbbbb",
 		NomadNamespace:     config.DefaultNomadNamespace,
 		OrdinaryNamespaces: []string{"default"},
-		ControlNamespace:   config.DefaultControlNamespace,
+		ProtectedJobs:      []string{"adun-host", "litellm", "litellm-budget-test"},
 		MaxLogBytes:        config.DefaultMaxLogBytes,
 		AllowDestructive:   true,
 		EnableHCDiag:       true,
-		AllowedNamespaces:  []string{"default", "adun", "other"},
+		AllowedNamespaces:  []string{"default", "other"},
 	}
 	for _, m := range mutate {
 		m(cfg)
@@ -116,6 +116,8 @@ func dockerJob(id, ns, image string, config map[string]any) *api.Job {
 const (
 	allocDefault  = "aaaaaaaa-0000-0000-0000-000000000001"
 	allocAdun     = "aaaaaaaa-0000-0000-0000-000000000002"
+	allocBudget   = "aaaaaaaa-0000-0000-0000-000000000003"
+	allocLookAlik = "aaaaaaaa-0000-0000-0000-000000000004"
 	deployDefault = "dddddddd-0000-0000-0000-000000000001"
 	deployAdun    = "dddddddd-0000-0000-0000-000000000002"
 
@@ -129,9 +131,13 @@ func (f *fixture) loadState() {
 	web.TaskGroups[0].Volumes = map[string]*api.VolumeRequest{"data": {Name: "data", Type: "host", Source: "data"}}
 	rogue := dockerJob("rogue", "default", evilImage, nil)
 	meta := dockerJob("metaimg", "default", "${NOMAD_META_image}", nil)
-	host := dockerJob("adun-host", "adun", "docker-registry.aiur.leon.click/adun-opencode:1", nil)
+	host := dockerJob("adun-host", "default", "docker-registry.aiur.leon.click/adun-opencode:1", nil)
+	litellm := dockerJob("litellm", "default", "docker-registry.aiur.leon.click/litellm:1", nil)
+	budget := dockerJob("litellm-budget-test", "default", "busybox:1.36", nil)
+	// A job of Val's whose name starts like a protected one is not protected.
+	lookAlike := dockerJob("litellm-ui", "default", "busybox:1.36", nil)
 
-	for _, j := range []*api.Job{web, rogue, meta, host} {
+	for _, j := range []*api.Job{web, rogue, meta, host, litellm, budget, lookAlike} {
 		f.nomad.JSON("/v1/job/"+*j.ID, j)
 	}
 	// web's version 1 ran an image from an unknown repository.
@@ -141,10 +147,14 @@ func (f *fixture) loadState() {
 	f.nomad.JSON("/v1/job/adun-host/versions", &api.JobVersionsResponse{Versions: []*api.Job{host}})
 
 	f.nomad.JSON("/v1/allocation/"+allocDefault, &api.Allocation{ID: allocDefault, Namespace: "default", JobID: "web"})
-	f.nomad.JSON("/v1/allocation/"+allocAdun, &api.Allocation{ID: allocAdun, Namespace: "adun", JobID: "adun-host"})
+	f.nomad.JSON("/v1/allocation/"+allocAdun, &api.Allocation{ID: allocAdun, Namespace: "default", JobID: "adun-host"})
+	// A periodic launch of the budget test runs as a child job.
+	f.nomad.JSON("/v1/allocation/"+allocBudget, &api.Allocation{ID: allocBudget, Namespace: "default",
+		JobID: "litellm-budget-test/periodic-1764400000"})
+	f.nomad.JSON("/v1/allocation/"+allocLookAlik, &api.Allocation{ID: allocLookAlik, Namespace: "default", JobID: "litellm-ui"})
 
 	f.nomad.JSON("/v1/deployment/"+deployDefault, &api.Deployment{ID: deployDefault, Namespace: "default", JobID: "web", JobVersion: 3})
-	f.nomad.JSON("/v1/deployment/"+deployAdun, &api.Deployment{ID: deployAdun, Namespace: "adun", JobID: "adun-host", JobVersion: 3})
+	f.nomad.JSON("/v1/deployment/"+deployAdun, &api.Deployment{ID: deployAdun, Namespace: "default", JobID: "adun-host", JobVersion: 3})
 
 	// The parse endpoint answers from the HCL's text, standing in for
 	// Nomad's own parser.
@@ -162,14 +172,18 @@ func (f *fixture) loadState() {
 			return
 		}
 		ns := ""
-		if strings.Contains(body.JobHCL, `namespace = "adun"`) {
-			ns = "adun"
+		if strings.Contains(body.JobHCL, `namespace = "other"`) {
+			ns = "other"
 		}
 		image := "busybox:1.36"
 		if strings.Contains(body.JobHCL, "evil") {
 			image = evilImage
 		}
-		j := dockerJob("hcl", ns, image, nil)
+		id := "hcl"
+		if strings.Contains(body.JobHCL, `job "litellm"`) {
+			id = "litellm"
+		}
+		j := dockerJob(id, ns, image, nil)
 		if ns == "" {
 			j.Namespace = nil
 		}
@@ -231,6 +245,11 @@ var (
 	highDelete  = expect{decision: decisionAsk, tier: tierHigh, risks: []string{riskDelete}}
 	refused     = expect{decision: decisionDeny}
 )
+
+// protectedJob is the answer for a write to a job of Adun's own controls.
+func protectedJob(job string) expect {
+	return because(highInfra, fmt.Sprintf("Job %q holds Adun's own controls, so a change to it needs your fingerprint.", job))
+}
 
 func with(e expect, change func(*expect)) expect {
 	change(&e)
@@ -300,13 +319,6 @@ func TestSecretReadsAreDenied(t *testing.T) {
 
 func TestJobWrites(t *testing.T) {
 	f := newFixture(t)
-	adun := func(extra map[string]any) map[string]any {
-		out := map[string]any{"namespace": "adun"}
-		for k, v := range extra {
-			out[k] = v
-		}
-		return out
-	}
 	rawExec := &api.Job{ID: ptr("cron"), TaskGroups: []*api.TaskGroup{{Name: ptr("g"), Tasks: []*api.Task{{
 		Name: "t", Driver: "raw_exec", Config: map[string]any{"command": "/usr/local/bin/backup"}}}}}}
 	privileged := dockerJob("new", "default", "busybox:1.36", map[string]any{"privileged": true, "volumes": []any{"/:/host"}})
@@ -340,18 +352,29 @@ func TestJobWrites(t *testing.T) {
 			because(highInfra, "set at run time")},
 		{"image loaded from a file", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "default", "busybox:1.36", map[string]any{"load": "x.tar"}))},
 			because(highInfra, "loaded from a file")},
-		{"spec naming another namespace", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "adun", "busybox:1.36", nil))},
-			because(refused, `names namespace "adun"`)},
-		{"known image in adun", "run_job", adun(map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "adun", "busybox:1.36", nil))}),
-			because(highInfra, "Adun's own controls")},
+		{"spec naming another namespace", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("new", "other", "busybox:1.36", nil))},
+			because(refused, `names namespace "other"`)},
+		{"submit adun-host with a known image", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("adun-host", "default", "docker-registry.aiur.leon.click/adun-opencode:2", nil))},
+			protectedJob("adun-host")},
+		{"submit litellm", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("litellm", "default", "busybox:1.36", nil))},
+			protectedJob("litellm")},
+		{"submit the budget test", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("litellm-budget-test", "default", "busybox:1.36", nil))},
+			protectedJob("litellm-budget-test")},
+		{"submit a protected name in another namespace", "run_job", map[string]any{"namespace": "other", "jobspec": jsonSpec(t, dockerJob("adun-host", "other", "busybox:1.36", nil))},
+			protectedJob("adun-host")},
+		{"submit a look-alike name", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("litellm-ui", "default", "busybox:1.36", nil))},
+			because(ordinaryAsk, `Submit job "litellm-ui" in namespace "default"`)},
+		{"submit a name that differs in case", "run_job", map[string]any{"jobspec": jsonSpec(t, dockerJob("Adun-Host", "default", "busybox:1.36", nil))},
+			ordinaryAsk},
+		{"hcl spec naming a protected job", "run_job", map[string]any{"jobspec": `job "litellm" { group "g" {} }`}, protectedJob("litellm")},
 		{"job in another namespace", "run_job", map[string]any{"namespace": "other", "jobspec": jsonSpec(t, dockerJob("new", "other", "busybox:1.36", nil))},
 			because(highInfra, "outside the namespaces where Adun's changes are ordinary (default)")},
 		{"unparseable json", "run_job", map[string]any{"jobspec": `{"Job": [`}, because(highInfra, "could not read the job")},
 		{"missing spec", "run_job", nil, refused},
 		{"hcl spec", "run_job", map[string]any{"jobspec": `job "hcl" { group "g" {} }`}, ordinaryAsk},
 		{"hcl spec with an unknown image", "run_job", map[string]any{"jobspec": `job "hcl" { evil }`}, because(highInfra, "docker.io/evil/miner")},
-		{"hcl spec naming adun sent to default", "run_job", map[string]any{"jobspec": `job "hcl" { namespace = "adun" }`},
-			because(refused, `names namespace "adun"`)},
+		{"hcl spec naming other sent to default", "run_job", map[string]any{"jobspec": `job "hcl" { namespace = "other" }`},
+			because(refused, `names namespace "other"`)},
 		{"hcl spec that does not parse", "run_job", map[string]any{"jobspec": `job "hcl" { broken`}, because(highInfra, "could not read the job")},
 		{"hcl spec calling timestamp", "run_job", map[string]any{"jobspec": `job "hcl" { meta { t = timestamp() } }`},
 			because(highInfra, "timestamp()")},
@@ -362,32 +385,37 @@ func TestJobWrites(t *testing.T) {
 		{"stop in default", "stop_job", map[string]any{"job_id": "web"}, because(ordinaryAsk, `Stop job "web" in namespace "default"`)},
 		{"stop a job with an unknown image", "stop_job", map[string]any{"job_id": "rogue"}, ordinaryAsk},
 		{"purge in default", "stop_job", map[string]any{"job_id": "web", "purge": true}, highDelete},
-		{"stop in adun", "stop_job", adun(map[string]any{"job_id": "adun-host"}), highInfra},
-		{"purge in adun", "stop_job", adun(map[string]any{"job_id": "adun-host", "purge": true}),
-			with(highInfra, func(e *expect) { e.risks = []string{riskDelete, riskInfrastructure} })},
+		{"stop adun-host", "stop_job", map[string]any{"job_id": "adun-host"}, protectedJob("adun-host")},
+		{"stop litellm", "stop_job", map[string]any{"job_id": "litellm"}, protectedJob("litellm")},
+		{"stop a child of the budget test", "stop_job", map[string]any{"job_id": "litellm-budget-test/periodic-1764400000"},
+			protectedJob("litellm-budget-test")},
+		{"stop a look-alike job", "stop_job", map[string]any{"job_id": "litellm-ui"}, ordinaryAsk},
+		{"stop a job whose name only contains a protected one", "stop_job", map[string]any{"job_id": "old-adun-host"}, ordinaryAsk},
+		{"purge adun-host", "stop_job", map[string]any{"job_id": "adun-host", "purge": true},
+			with(protectedJob("adun-host"), func(e *expect) { e.risks = []string{riskDelete, riskInfrastructure} })},
 		{"stop without a job", "stop_job", map[string]any{}, refused},
 
 		{"scale in default", "scale_task_group", map[string]any{"job_id": "web", "task_group": "g", "count": 2}, ordinaryAsk},
 		{"scale a job with an unknown image", "scale_task_group", map[string]any{"job_id": "rogue", "task_group": "g", "count": 2}, ordinaryAsk},
 		{"scale a job that is not there", "scale_task_group", map[string]any{"job_id": "ghost", "task_group": "g", "count": 2}, ordinaryAsk},
 		{"scale without a job", "scale_task_group", map[string]any{"task_group": "g", "count": 2}, refused},
-		{"scale in adun", "scale_task_group", adun(map[string]any{"job_id": "adun-host", "task_group": "g", "count": 0}), highInfra},
+		{"scale adun-host", "scale_task_group", map[string]any{"job_id": "adun-host", "task_group": "g", "count": 0}, protectedJob("adun-host")},
 
 		{"revert to a version with a known image", "revert_job_version", map[string]any{"job_id": "web", "version": 3}, ordinaryAsk},
 		{"revert to a version with an unknown image", "revert_job_version", map[string]any{"job_id": "web", "version": 1},
 			because(highInfra, "docker.io/evil/miner")},
 		{"revert to a missing version", "revert_job_version", map[string]any{"job_id": "web", "version": 7}, because(highInfra, "could not read the job")},
 		{"revert without a version", "revert_job_version", map[string]any{"job_id": "web"}, refused},
-		{"revert in adun", "revert_job_version", adun(map[string]any{"job_id": "adun-host", "version": 3}), highInfra},
+		{"revert adun-host", "revert_job_version", map[string]any{"job_id": "adun-host", "version": 3}, protectedJob("adun-host")},
 
 		{"dispatch a job with a known image", "dispatch_parameterized_job", map[string]any{"job_id": "web"}, ordinaryAsk},
 		{"dispatch a job whose image comes from its metadata", "dispatch_parameterized_job", map[string]any{"job_id": "metaimg", "meta": map[string]any{"image": "evil/x"}},
 			because(highInfra, "set at run time")},
 		{"dispatch a job with an unknown image", "dispatch_parameterized_job", map[string]any{"job_id": "rogue"}, highInfra},
-		{"dispatch in adun", "dispatch_parameterized_job", adun(map[string]any{"job_id": "adun-host"}), highInfra},
+		{"dispatch the budget test", "dispatch_parameterized_job", map[string]any{"job_id": "litellm-budget-test"}, protectedJob("litellm-budget-test")},
 
 		{"force a periodic job", "force_periodic_job", map[string]any{"job_id": "rogue"}, ordinaryAsk},
-		{"force in adun", "force_periodic_job", adun(map[string]any{"job_id": "adun-host"}), highInfra},
+		{"force the budget test", "force_periodic_job", map[string]any{"job_id": "litellm-budget-test"}, protectedJob("litellm-budget-test")},
 
 		{"edit to a new tag", "edit_job", map[string]any{"job_id": "web", "image": "busybox:1.37"},
 			because(ordinaryAsk, `Change job "web" (g.t image: busybox:1.36 -> busybox:1.37) in namespace "default"`)},
@@ -399,8 +427,12 @@ func TestJobWrites(t *testing.T) {
 		{"edit that changes nothing", "edit_job", map[string]any{"job_id": "web", "image": "busybox:1.36"}, because(refused, "changes nothing")},
 		{"edit the tool refuses", "edit_job", map[string]any{"job_id": "web", "priority": 500}, because(refused, "Invalid priority")},
 		{"edit a job that is not there", "edit_job", map[string]any{"job_id": "ghost", "count": 1}, because(highInfra, "could not read the job")},
-		{"edit in adun", "edit_job", adun(map[string]any{"job_id": "adun-host", "image": "docker-registry.aiur.leon.click/adun-opencode:2"}),
-			because(highInfra, "Adun's own controls")},
+		{"edit adun-host", "edit_job", map[string]any{"job_id": "adun-host", "image": "docker-registry.aiur.leon.click/adun-opencode:2"},
+			protectedJob("adun-host")},
+		{"edit litellm says what changes", "edit_job", map[string]any{"job_id": "litellm", "image": "docker-registry.aiur.leon.click/litellm:2"},
+			because(highInfra, `Change job "litellm" (g.t image: docker-registry.aiur.leon.click/litellm:1 -> docker-registry.aiur.leon.click/litellm:2) in namespace "default". Job "litellm" holds Adun's own controls`)},
+		{"dry run of an edit of adun-host", "edit_job", map[string]any{"job_id": "adun-host", "count": 0, "dry_run": true},
+			expect{decision: decisionAllow, access: accessRead}},
 		{"dry run of an edit", "edit_job", map[string]any{"job_id": "web", "image": "evil/miner:2", "dry_run": true},
 			expect{decision: decisionAllow, access: accessRead}},
 	}
@@ -423,12 +455,15 @@ func TestAllocationAndDeploymentWrites(t *testing.T) {
 		{"restart in default", "restart_allocation", map[string]any{"alloc_id": allocDefault}, because(ordinaryAsk, `of job "web" in namespace "default"`)},
 		{"stop in default", "stop_allocation", map[string]any{"alloc_id": allocDefault}, ordinaryAsk},
 		{"signal in default", "signal_allocation", map[string]any{"alloc_id": allocDefault, "signal": "SIGHUP"}, ordinaryAsk},
-		{"restart in adun", "restart_allocation", map[string]any{"alloc_id": allocAdun, "namespace": "adun"}, highInfra},
-		{"stop in adun", "stop_allocation", map[string]any{"alloc_id": allocAdun, "namespace": "adun"}, highInfra},
-		{"signal in adun", "signal_allocation", map[string]any{"alloc_id": allocAdun, "namespace": "adun", "signal": "SIGKILL"}, highInfra},
-		{"adun allocation named as default", "stop_allocation", map[string]any{"alloc_id": allocAdun},
-			because(highInfra, `in namespace "adun", which holds Adun's own controls`)},
-		{"default allocation named as adun", "stop_allocation", map[string]any{"alloc_id": allocDefault, "namespace": "adun"}, ordinaryAsk},
+		{"restart adun-host's allocation", "restart_allocation", map[string]any{"alloc_id": allocAdun},
+			because(protectedJob("adun-host"), `Restart allocation "`+allocAdun+`" of job "adun-host" in namespace "default"`)},
+		{"stop adun-host's allocation", "stop_allocation", map[string]any{"alloc_id": allocAdun}, protectedJob("adun-host")},
+		{"signal adun-host's allocation", "signal_allocation", map[string]any{"alloc_id": allocAdun, "signal": "SIGKILL"}, protectedJob("adun-host")},
+		{"restart a periodic budget test", "restart_allocation", map[string]any{"alloc_id": allocBudget}, protectedJob("litellm-budget-test")},
+		{"restart a look-alike job's allocation", "restart_allocation", map[string]any{"alloc_id": allocLookAlik}, ordinaryAsk},
+		{"adun-host's allocation named as other", "stop_allocation", map[string]any{"alloc_id": allocAdun, "namespace": "other"},
+			protectedJob("adun-host")},
+		{"default allocation named as other", "stop_allocation", map[string]any{"alloc_id": allocDefault, "namespace": "other"}, ordinaryAsk},
 		{"allocation that cannot be read", "stop_allocation", map[string]any{"alloc_id": "ffffffff-0000-0000-0000-000000000000"},
 			because(highInfra, "could not be read")},
 
@@ -437,9 +472,12 @@ func TestAllocationAndDeploymentWrites(t *testing.T) {
 		{"pause in default", "pause_deployment", map[string]any{"deployment_id": deployDefault}, ordinaryAsk},
 		{"unblock in default", "unblock_deployment", map[string]any{"deployment_id": deployDefault}, ordinaryAsk},
 		{"health in default", "set_deployment_alloc_health", map[string]any{"deployment_id": deployDefault, "healthy_allocation_ids": []any{allocDefault}}, ordinaryAsk},
-		{"promote in adun", "promote_deployment", map[string]any{"deployment_id": deployAdun, "namespace": "adun"}, highInfra},
-		{"fail in adun", "fail_deployment", map[string]any{"deployment_id": deployAdun, "namespace": "adun"}, highInfra},
-		{"adun deployment named as default", "pause_deployment", map[string]any{"deployment_id": deployAdun}, highInfra},
+		{"promote adun-host's deployment", "promote_deployment", map[string]any{"deployment_id": deployAdun}, protectedJob("adun-host")},
+		{"fail adun-host's deployment", "fail_deployment", map[string]any{"deployment_id": deployAdun}, protectedJob("adun-host")},
+		{"pause adun-host's deployment", "pause_deployment", map[string]any{"deployment_id": deployAdun}, protectedJob("adun-host")},
+		{"unblock adun-host's deployment", "unblock_deployment", map[string]any{"deployment_id": deployAdun}, protectedJob("adun-host")},
+		{"health in adun-host's deployment", "set_deployment_alloc_health", map[string]any{"deployment_id": deployAdun, "healthy_allocation_ids": []any{allocAdun}}, protectedJob("adun-host")},
+		{"adun-host's deployment named as other", "pause_deployment", map[string]any{"deployment_id": deployAdun, "namespace": "other"}, protectedJob("adun-host")},
 		{"deployment that cannot be read", "pause_deployment", map[string]any{"deployment_id": "ffffffff-0000-0000-0000-000000000000"}, highInfra},
 	}
 	for _, tc := range cases {
@@ -455,10 +493,26 @@ func TestVariableWrites(t *testing.T) {
 	f.assert("write_variable", map[string]any{"path": "nomad/jobs/web", "items": map[string]any{"k": "v"}},
 		because(ordinaryAsk, `Write variable "nomad/jobs/web" in namespace "default"`))
 	f.assert("delete_variable", map[string]any{"path": "nomad/jobs/web"}, highDelete)
-	f.assert("write_variable", map[string]any{"path": "nomad/jobs/adun-host", "namespace": "adun", "items": map[string]any{"kill_switch": "off"}},
-		because(highInfra, "Adun's own controls"))
-	f.assert("delete_variable", map[string]any{"path": "nomad/jobs/adun-host", "namespace": "adun"},
-		with(highInfra, func(e *expect) { e.risks = []string{riskDelete, riskInfrastructure} }))
+	// The kill switch of adun-host renders from its job variable.
+	f.assert("write_variable", map[string]any{"path": "nomad/jobs/adun-host", "items": map[string]any{"kill_switch": "off"}},
+		protectedJob("adun-host"))
+	f.assert("delete_variable", map[string]any{"path": "nomad/jobs/adun-host"},
+		with(protectedJob("adun-host"), func(e *expect) { e.risks = []string{riskDelete, riskInfrastructure} }))
+	for _, path := range []string{"nomad/jobs/adun-host/opencode", "nomad/jobs/adun-host/opencode/warden", "/nomad/jobs/litellm",
+		"nomad/jobs/litellm-budget-test/g"} {
+		f.assert("write_variable", map[string]any{"path": path, "items": map[string]any{"k": "v"}}, because(highInfra, "holds Adun's own controls"))
+	}
+	f.assert("write_variable", map[string]any{"path": "nomad/jobs/adun-host", "namespace": "other", "items": map[string]any{"k": "v"}},
+		protectedJob("adun-host"))
+	// Every job in the namespace reads nomad/jobs.
+	for _, path := range []string{"nomad/jobs", "nomad/jobs/", "/nomad/jobs"} {
+		f.assert("write_variable", map[string]any{"path": path, "items": map[string]any{"k": "v"}},
+			because(highInfra, "Every job in the namespace reads this variable, the jobs that hold Adun's own controls (adun-host, litellm, litellm-budget-test) among them"))
+	}
+	// Paths that only look like a protected job's stay ordinary.
+	for _, path := range []string{"nomad/jobs/litellm-ui", "nomad/jobsx/adun-host", "adun-host", "config/nomad/jobs/adun-host"} {
+		f.assert("write_variable", map[string]any{"path": path, "items": map[string]any{"k": "v"}}, ordinaryAsk)
+	}
 }
 
 func TestClusterWritesAreHighTier(t *testing.T) {
@@ -506,14 +560,18 @@ func TestServerSettingsDenyWrites(t *testing.T) {
 func TestNamespacesAreConfigurable(t *testing.T) {
 	two := newFixture(t, func(c *config.Config) { c.OrdinaryNamespaces = []string{"default", "other"} })
 	two.assert("stop_job", map[string]any{"job_id": "web", "namespace": "other"}, ordinaryAsk)
-	two.assert("stop_job", map[string]any{"job_id": "adun-host", "namespace": "adun"}, because(highInfra, "Adun's own controls"))
+	two.assert("stop_job", map[string]any{"job_id": "adun-host", "namespace": "other"}, protectedJob("adun-host"))
 
 	none := newFixture(t, func(c *config.Config) { c.OrdinaryNamespaces = nil })
 	none.assert("stop_job", map[string]any{"job_id": "web"}, because(highInfra, "are ordinary (none)"))
+	none.assert("stop_job", map[string]any{"job_id": "adun-host"}, protectedJob("adun-host"))
+}
 
-	moved := newFixture(t, func(c *config.Config) { c.ControlNamespace = "other" })
-	moved.assert("stop_job", map[string]any{"job_id": "x", "namespace": "other"}, because(highInfra, "Adun's own controls"))
-	moved.assert("stop_job", map[string]any{"job_id": "adun-host", "namespace": "adun"}, because(highInfra, "outside the namespaces"))
+func TestProtectedJobsAreConfigurable(t *testing.T) {
+	moved := newFixture(t, func(c *config.Config) { c.ProtectedJobs = []string{"web"} })
+	moved.assert("stop_job", map[string]any{"job_id": "web"}, protectedJob("web"))
+	moved.assert("stop_job", map[string]any{"job_id": "adun-host"}, because(ordinaryAsk, `Stop job "adun-host" in namespace "default".`))
+	moved.assert("restart_allocation", map[string]any{"alloc_id": allocDefault}, protectedJob("web"))
 }
 
 func TestWithoutKnownImagesEveryImageIsHighTier(t *testing.T) {
@@ -530,9 +588,9 @@ func TestNoWriteIsAllowedUnasked(t *testing.T) {
 		{"job_id": "web", "task_group": "g", "count": 1, "version": 3, "alloc_id": allocDefault, "deployment_id": deployDefault,
 			"path": "nomad/jobs/web", "node_id": "n", "name": "default", "peer_id": "p", "image": "busybox:1.37",
 			"jobspec": jsonSpec(t, dockerJob("web", "default", "busybox:1.36", nil))},
-		{"namespace": "adun", "job_id": "adun-host", "task_group": "g", "count": 1, "version": 3, "alloc_id": allocAdun,
+		{"job_id": "adun-host", "task_group": "g", "count": 1, "version": 3, "alloc_id": allocAdun,
 			"deployment_id": deployAdun, "path": "nomad/jobs/adun-host", "image": "busybox:1.37",
-			"jobspec": jsonSpec(t, dockerJob("adun-host", "adun", "busybox:1.36", nil))},
+			"jobspec": jsonSpec(t, dockerJob("adun-host", "default", "busybox:1.36", nil))},
 	}
 	for _, tool := range tools.Catalog(f.checker.p) {
 		name := tool.Tool.Name
@@ -541,11 +599,34 @@ func TestNoWriteIsAllowedUnasked(t *testing.T) {
 		}
 		for _, a := range args {
 			got := f.check(name, a)
-			require.NotEqual(t, decisionAllow, got.Decision, "%s %v: %s", name, a["namespace"], got.Reason)
+			require.NotEqual(t, decisionAllow, got.Decision, "%s %v: %s", name, a["job_id"], got.Reason)
 			if got.Effects != nil && got.Effects.Workspace != nil {
 				require.False(t, *got.Effects.Workspace, name)
 			}
 		}
+	}
+}
+
+// Every write tool that can reach adun-host asks at the high tier or is
+// refused, whichever argument names the job.
+func TestEveryWriteToAProtectedJobIsHighTier(t *testing.T) {
+	f := newFixture(t)
+	args := map[string]any{"job_id": "adun-host", "task_group": "g", "count": 1, "version": 3, "alloc_id": allocAdun,
+		"deployment_id": deployAdun, "path": "nomad/jobs/adun-host", "image": "busybox:1.37", "signal": "SIGHUP",
+		"healthy_allocation_ids": []any{allocAdun}, "node_id": "n", "name": "default", "peer_id": "p",
+		"jobspec": jsonSpec(t, dockerJob("adun-host", "default", "busybox:1.36", nil))}
+	for _, tool := range tools.Catalog(f.checker.p) {
+		name := tool.Tool.Name
+		if !f.checker.gate.IsMutating(name) || name == "collect_hcdiag" {
+			continue
+		}
+		got := f.check(name, args)
+		if got.Decision == decisionDeny {
+			continue
+		}
+		require.Equal(t, decisionAsk, got.Decision, "%s: %s", name, got.Reason)
+		require.Equal(t, tierHigh, got.Tier, "%s: %s", name, got.Reason)
+		require.Contains(t, got.Effects.Risks, riskInfrastructure, name)
 	}
 }
 

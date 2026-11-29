@@ -13,11 +13,11 @@ breaking change to any of them means a new major version.
 ### Added
 
 - `POST /permission`, Adun's permission check, on its own loopback port. It answers from the cluster's state and follows the JSON Schemas in `pkg/permission/schema/`. See `docs/ADUN.md`.
-- Rule 11's tiers in the check. A write in `NOMAD_MCP_ORDINARY_NAMESPACES` (default `default`) asks at the ordinary tier. A write in `NOMAD_MCP_CONTROL_NAMESPACE` (default `adun`) or any other namespace, a cluster write, and a job image from an unknown repository ask at the high tier. No write is allowed unasked.
+- Rule 11's tiers in the check. A write in `NOMAD_MCP_ORDINARY_NAMESPACES` (default `default`) asks at the ordinary tier. A write to a job in `NOMAD_MCP_PROTECTED_JOBS` (default `adun-host,litellm,litellm-budget-test`), to its child jobs, allocations, deployments or job variables, a write to the variable `nomad/jobs`, a write in any other namespace, a cluster write, and a job image from an unknown repository ask at the high tier. No write is allowed unasked.
 - `NOMAD_MCP_KNOWN_IMAGES_FILE`, the known image repositories, required with the check, and `scripts/known-images.sh`, which writes it from `nomad.org`.
 - `NOMAD_MCP_WRITE_TOKEN`: mutating tools use it, and reads keep `NOMAD_TOKEN`.
 - `NOMAD_MCP_HTTP_TOKEN_FILE`: a bearer token for the MCP endpoint.
-- `deploy/adun/`: the two ACL policies. The write policy covers `default` and `adun`.
+- `deploy/adun/`: the two ACL policies. The write policy covers `default` only.
 - The check's reason for `run_job`, `edit_job`, `revert_job_version` and `dispatch_parameterized_job` says whether the call creates or replaces the job, and summarises what changes from Nomad's plan diff: images, commands and arguments, environment variable names, templates, volumes, drivers, network modes, privileges and counts. It never shows a secret value, and it is bounded to 1,200 characters. See "What a prompt shows" in `docs/ADUN.md`.
 
 ### Changed
@@ -31,6 +31,7 @@ breaking change to any of them means a new major version.
 ### Removed
 
 - The `agent` namespace of the fork's first commit: `NOMAD_MCP_WORKSPACE_NAMESPACE`, the rule 2 job inspection in `pkg/workspace`, the tools' refusals of jobs and of allocations and deployments in another namespace than the call names, and `deploy/adun/agent-namespace.hcl`. Rule 11 replaced them on 2026-11-20. The server ignores `NOMAD_MCP_WORKSPACE_NAMESPACE` if it is still set.
+- The `adun` namespace for Adun's own controls, and `NOMAD_MCP_CONTROL_NAMESPACE`. Rule 11 moved Adun's jobs to `default` on 2026-11-29, and `NOMAD_MCP_PROTECTED_JOBS` protects them by name. The server refuses to start while `NOMAD_MCP_CONTROL_NAMESPACE` is set.
 
 ## [1.4.0] — 2026-09-02
 

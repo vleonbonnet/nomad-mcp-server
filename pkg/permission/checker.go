@@ -44,7 +44,8 @@ type Checker struct {
 	known *images.Known
 
 	ordinary map[string]bool
-	control  string
+	// protected holds the IDs of the jobs that are Adun's own controls.
+	protected []string
 }
 
 // NewChecker builds a Checker for the tools a server registered. The gate must
@@ -64,7 +65,7 @@ func NewChecker(p *client.Provider, gate *client.Gate, registered []server.Serve
 		ordinary[ns] = true
 	}
 	return &Checker{p: p, gate: gate, nomad: nomad, logger: p.Logger(), offered: offered,
-		known: known, ordinary: ordinary, control: p.Config().ControlNamespace}, nil
+		known: known, ordinary: ordinary, protected: p.Config().ProtectedJobs}, nil
 }
 
 // Check answers one permission check.
@@ -102,8 +103,9 @@ func (c *Checker) Check(ctx context.Context, tool string, args map[string]any) c
 
 // verdict turns an assessment into the protocol's answer, by rule 11 of Adun's
 // design: a write in Val's namespaces asks at the ordinary tier, and a write
-// to Adun's own controls, to the cluster itself, or with a job image from an
-// unknown repository asks at the high tier.
+// to a job that holds Adun's own controls, to the cluster itself, outside
+// Val's namespaces, or with a job image from an unknown repository asks at the
+// high tier.
 func (c *Checker) verdict(a assessment) checkResponse {
 	var risks []string
 	if a.deletes {
@@ -145,12 +147,18 @@ func (c *Checker) verdict(a assessment) checkResponse {
 	case a.cluster:
 		return high(a.action + ". This changes the Nomad cluster itself.")
 
-	case !a.known:
-		return high(fmt.Sprintf("%s. The check cannot tell which namespace this changes, because %s, "+
-			"so it asks as for Adun's own controls.", a.action, a.why))
+	case c.protectedJob(a.jobID) != "":
+		return high(fmt.Sprintf("%s in namespace %q. Job %q holds Adun's own controls, so a change to it "+
+			"needs your fingerprint.", a.action, a.namespace, c.protectedJob(a.jobID)))
 
-	case a.namespace == c.control:
-		return high(fmt.Sprintf("%s in namespace %q, which holds Adun's own controls.", a.action, a.namespace))
+	case a.everyJob:
+		return high(fmt.Sprintf("%s in namespace %q. Every job in the namespace reads this variable, "+
+			"the jobs that hold Adun's own controls (%s) among them, so a change needs your fingerprint.",
+			a.action, a.namespace, strings.Join(c.protected, ", ")))
+
+	case !a.known:
+		return high(fmt.Sprintf("%s. The check cannot tell which job or namespace this changes, because %s, "+
+			"so it asks as for Adun's own controls.", a.action, a.why))
 
 	case !c.ordinary[a.namespace]:
 		return high(fmt.Sprintf("%s in namespace %q, outside the namespaces where Adun's changes are "+
@@ -184,6 +192,22 @@ func tierFor(risks []string) string {
 		return tierHigh
 	}
 	return tierOrdinary
+}
+
+// protectedJob returns the protected job that id is, or is a child of, or ""
+// for none. Nomad names the child jobs of a dispatch or a periodic launch
+// "<parent>/dispatch-..." and "<parent>/periodic-...". IDs are compared
+// exactly, since Nomad's are case sensitive.
+func (c *Checker) protectedJob(id string) string {
+	if id == "" {
+		return ""
+	}
+	for _, p := range c.protected {
+		if id == p || strings.HasPrefix(id, p+"/") {
+			return p
+		}
+	}
+	return ""
 }
 
 func (c *Checker) ordinaryList() string {
